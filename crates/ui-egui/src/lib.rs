@@ -102,6 +102,8 @@ pub mod date_picker;
 pub mod dates;
 mod dav_job;
 #[cfg(test)]
+mod dav_job_cards_tests;
+#[cfg(test)]
 mod dav_job_tests;
 #[cfg(test)]
 mod dav_secrets_tests;

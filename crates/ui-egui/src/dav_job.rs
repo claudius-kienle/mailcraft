@@ -29,7 +29,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::mpsc::Receiver;
 
-use mailcraft_model::{DavAsk, DavDownload, DavProblem, Id};
+use mailcraft_model::{DavAsk, DavCards, DavCardsSent, DavDownload, DavProblem, Id};
 use serde_json::{Value, json};
 
 use crate::{MailApp, now_ms};
@@ -47,6 +47,9 @@ pub struct DavJob {
     /// The passwords the account has for its origins, which the host sends only in answer to that
     /// origin's own challenge.
     pub passwords: HashMap<String, String>,
+    /// What waits to go up to the account's CardDAV address books, put up before the read
+    /// (`mailcraft_net::dav::send_cards`); none when nothing waits.
+    pub cards: Option<DavCards>,
 }
 
 /// Shows nothing of the asking and no password.
@@ -56,10 +59,11 @@ impl std::fmt::Debug for DavJob {
     }
 }
 
-/// What the host read.
+/// What the host read, and what the server made of the cards put up first.
 #[derive(Debug)]
 pub struct DavDone {
     pub download: DavDownload,
+    pub sent: Option<DavCardsSent>,
 }
 
 /// What the window remembers of the job.
@@ -172,7 +176,7 @@ impl MailApp {
                 Ok(done) => done,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    DavDone { download: DavDownload { account, problem: DavProblem::Unreachable, ..Default::default() } }
+                    DavDone { download: DavDownload { account, problem: DavProblem::Unreachable, ..Default::default() }, sent: None }
                 }
             };
             self.dav.job = None;
@@ -216,10 +220,18 @@ impl MailApp {
         let account = ask.account;
         let sent = self.dav_passwords_of(account);
         let passwords: HashMap<String, String> = sent.iter().map(|(o, (p, _))| (o.clone(), p.clone())).collect();
+        // What waits to go up to its address books goes in the same job, before the read: the read
+        // then shows what the server made of it.
+        let cards = self
+            .session
+            .run("sync.contactChanges", &json!({"account": account, "dav": true}))
+            .ok()
+            .and_then(|v| serde_json::from_value::<DavCards>(v).ok())
+            .filter(|c| !c.upload.ops.is_empty());
         let Some(start) = &self.services.dav else { return };
         self.dav.sent = sent;
         self.dav.sent_under = ask.server.clone();
-        let receive = start(DavJob { ask, passwords });
+        let receive = start(DavJob { ask, passwords, cards });
         self.dav.job = Some((account, receive));
     }
 
@@ -242,7 +254,7 @@ impl MailApp {
     }
 
     fn take_in_dav(&mut self, done: DavDone) {
-        let download = done.download;
+        let (download, sent_cards) = (done.download, done.sent);
         let (account, mut problem, mut signed_in) = (download.account, download.problem, download.signed_in.clone());
         let sent = std::mem::take(&mut self.dav.sent);
         let sent_under = std::mem::take(&mut self.dav.sent_under);
@@ -253,6 +265,18 @@ impl MailApp {
         let generation = self.session.dav_generation.get(&account).copied().unwrap_or(0);
         if sent_under != self.dav_identity(account) || download.generation != generation {
             return;
+        }
+        // What the server made of the cards put up: taken in before the read, which may already
+        // show it. What it refused is put back, and said once.
+        if let Some(sent) = sent_cards.filter(|s| !s.uploaded.outcomes.is_empty() || s.uploaded.token_refused) {
+            match self.session.run("sync.applyContactChanges", &json!({"result": sent.uploaded, "cards": sent.cards})) {
+                Ok(applied) => {
+                    if let Some(line) = crate::feedback("sync.applyContactChanges", &applied) {
+                        self.status(line);
+                    }
+                }
+                Err(_) => log::warn!("what a contacts server made of the changes sent couldn't be taken in"),
+            }
         }
         let applied = match self.session.run("sync.applyDav", &json!({"result": download})) {
             Ok(applied) => {

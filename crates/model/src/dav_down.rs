@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What a host asks of a calendar server, and what it brings back (#209, spec C5, ADR 0026): plain
-//! data between the engine (`sync.davRequest`, `sync.applyDav`) and a host with sockets
-//! (`mailcraft-net`), as [`crate::remote`] is for Microsoft Graph.
+//! What a host asks of a calendar and contacts server, and what it brings back (#209, spec C5, ADR
+//! 0026): plain data between the engine (`sync.davRequest`, `sync.applyDav`) and a host with
+//! sockets (`mailcraft-net`), as [`crate::remote`] is for Microsoft Graph. Calendars (CalDAV) and
+//! address books (CardDAV) are asked and brought back the same way; a collection says which it is.
 //!
 //! Everything in a [`DavDownload`] is hostile: it comes from a server through a host, or from a
 //! command's parameters. The engine cuts it to size and checks every address against the
@@ -50,6 +51,9 @@ pub struct DavAskCollection {
     /// ETag is not fetched again. (One the server gave no ETag for is left out once a day, so that
     /// a read fetches it again: nothing else would show that it changed.)
     pub known: Vec<DavKnown>,
+    /// An address book (CardDAV): its cards are fetched as such. Else a calendar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub contacts: bool,
 }
 
 /// A resource that is in the mailbox already.
@@ -75,8 +79,10 @@ pub struct DavAsk {
     pub trusted: String,
     /// The calendar homes of the settings.
     pub homes: Vec<String>,
+    /// The contacts homes of the settings (`addressbook-home-set`).
+    pub contact_homes: Vec<String>,
     /// List the homes' collections before reading them (first run, or when it is time to look for
-    /// calendars that came or went).
+    /// calendars and address books that came or went).
     pub list_homes: bool,
     /// The settings the read is made under ([`crate::DavServer::identity`]), handed back in the
     /// download: one read under settings that have changed since is not taken in.
@@ -95,6 +101,7 @@ impl std::fmt::Debug for DavAsk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DavAsk")
             .field("homes", &self.homes.len())
+            .field("contact_homes", &self.contact_homes.len())
             .field("list_homes", &self.list_homes)
             .field("collections", &self.collections.len())
             .finish()
@@ -116,15 +123,31 @@ pub struct DavCalendar {
     pub components: Vec<String>,
 }
 
-/// The calendars found in the homes.
+/// An address book the server lists.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DavAddressBook {
+    pub href: String,
+    pub name: String,
+    /// The owner may not change what is in it (`current-user-privilege-set`); a server that says
+    /// nothing is taken as read-only.
+    pub read_only: bool,
+}
+
+/// The calendars and address books found in the homes.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DavListing {
     pub calendars: Vec<DavCalendar>,
-    /// Every home was listed to its end. Only then does a calendar that isn't listed go.
+    /// Every calendar home was listed to its end. Only then does a calendar that isn't listed go.
     pub complete: bool,
     /// More collections came than are kept.
     pub capped: bool,
+    pub address_books: Vec<DavAddressBook>,
+    /// Every contacts home was listed to its end. Only then does an address book that isn't listed
+    /// go. (Said apart from `complete`: a contacts home that couldn't be listed is no word on the
+    /// calendars, nor the other way round.)
+    pub books_complete: bool,
 }
 
 /// One resource that changed, or is gone.
@@ -251,6 +274,44 @@ impl std::fmt::Debug for DavDownload {
     }
 }
 
+/// What goes up to an account's CardDAV address books now (`sync.contactChanges` with `"dav"`):
+/// the changes made here, as the ops every server's contacts go up by, and beside each the card it
+/// puts. Hostile once it has been through a host, as everything is.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DavCards {
+    #[serde(flatten)]
+    pub upload: crate::contact_sync::ContactsUpload,
+    /// For each op, in order: the card it puts (a new contact's, or the server's own card with only
+    /// the fields changed here replaced). Empty for a deletion, and for a change that can't be
+    /// written that way (the server's card isn't kept here, or isn't one that can be edited
+    /// without losing what it holds): the host refuses that one, and nothing is sent for it.
+    pub cards: Vec<String>,
+}
+
+impl std::fmt::Debug for DavCards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DavCards").field("ops", &self.upload.ops.len()).finish()
+    }
+}
+
+/// What an account's CardDAV server made of [`DavCards`] (`sync.applyContactChanges`): the
+/// outcomes as for any server, and beside each the card that was put (empty for none), which is
+/// kept as the server's own card from then on.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DavCardsSent {
+    #[serde(flatten)]
+    pub uploaded: crate::contact_sync::ContactsUploaded,
+    pub cards: Vec<String>,
+}
+
+impl std::fmt::Debug for DavCardsSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DavCardsSent").field("outcomes", &self.uploaded.outcomes.len()).finish()
+    }
+}
+
 macro_rules! counts_only {
     ($($t:ty),*) => {$(impl std::fmt::Debug for $t {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -258,7 +319,7 @@ macro_rules! counts_only {
         }
     })*};
 }
-counts_only!(DavAskCollection, DavKnown, DavCalendar, DavListing, DavChange, DavRead);
+counts_only!(DavAskCollection, DavKnown, DavCalendar, DavAddressBook, DavListing, DavChange, DavRead);
 
 #[cfg(test)]
 #[path = "dav_down_tests.rs"]
