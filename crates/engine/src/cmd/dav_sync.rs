@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(available),
         CommandSpec::new("sync.applyDav", "Apply Calendars and Contacts Server", "Send / Receive", apply)
             .pure()
-            .params(r#"{"result": DavDownload} — takes in what a host read from a calendar and contacts server: the calendars and address books its homes list (each address book a read-only contacts folder), and each collection's changed or gone resources (events, or contacts from cards). Refused, and nothing taken in, when the download was read under settings that have changed since. Answers {"added", "updated", "removed" (events and contacts), "calendars", "addressBooks", "skipped", "problem", "wait"}."#)
+            .params(r#"{"result": DavDownload} — takes in what a host read from a calendar and contacts server: the calendars and address books its homes list (each address book a contacts folder, which may be changed where the server lets the owner change it), and each collection's changed or gone resources (events, or contacts from cards). Refused, and nothing taken in, when the download was read under settings that have changed since. Answers {"added", "updated", "removed" (events and contacts), "calendars", "addressBooks", "skipped", "problem", "wait", "messages" (what the owner is told: a contact kept on this computer as its address book went)}."#)
             .when(super::dav_account::switched_on),
         CommandSpec::new("sync.davChanges", "Calendar and Contacts Changes to Send", "Send / Receive", changes)
             .pure()
@@ -154,7 +154,7 @@ pub(super) fn forget_account(s: &mut Session, account: Id, collections: &[String
         .filter(|f| f.account == account && f.owner.is_own() && hrefs.contains(f.remote.as_str()))
         .map(|f| f.remote.clone())
         .collect();
-    if drop_books(&mut s.mailbox, account, &books) {
+    if drop_books(&mut s.mailbox, account, &books).0 {
         s.dirty = true;
         s.mailbox_changed();
     }
@@ -322,6 +322,29 @@ fn request(s: &mut Session, v: &Value) -> CmdResult {
             ask.known.push(DavKnown { href: href.to_string(), etag: etag.clone() });
         }
     }
+    // A change waiting for a card that isn't kept here (a cache: the file may be gone) is written
+    // into the server's own card once that is read again: its address book is listed afresh (no
+    // token, no change tag), with the card not named as here, so that it is fetched.
+    if let Some(file) = s.path.as_deref() {
+        let waiting: Vec<(Id, &str)> = s
+            .mailbox
+            .contact_changes
+            .iter()
+            .filter(|c| c.account == account.id && c.kind == ContactChangeKind::Change && !c.remote.is_empty())
+            .map(|c| (c.folder, c.remote.as_str()))
+            .collect();
+        for (folder, remote) in waiting {
+            let Some(at) = by_folder.get(&folder).copied() else { continue };
+            if raw::has(file, account.id, remote) {
+                continue;
+            }
+            if let Some(ask) = collections.get_mut(at) {
+                ask.known.retain(|k| k.href != remote);
+                ask.sync_token.clear();
+                ask.ctag.clear();
+            }
+        }
+    }
     let ask = DavAsk {
         account: account.id,
         email: account.email.trim().to_string(),
@@ -353,6 +376,8 @@ struct Took {
     calendars: usize,
     /// Contacts folders made, renamed or removed for the server's address books.
     books: usize,
+    /// What the owner is told (a contact kept on this computer as its address book went), a few.
+    said: Vec<String>,
     skipped: usize,
     /// Something found no room here (events, their text, or a calendar).
     full: bool,
@@ -404,6 +429,7 @@ fn apply(s: &mut Session, v: &Value) -> CmdResult {
     let problem = if took.full && matches!(download.problem, DavProblem::None | DavProblem::Limits) { DavProblem::Full } else { download.problem };
     Ok(json!({
         "added": took.added, "updated": took.updated, "removed": took.removed, "calendars": took.calendars, "addressBooks": took.books,
+        "messages": took.said,
         "skipped": took.skipped.saturating_add(download.skipped as usize),
         "problem": serde_json::to_value(problem).unwrap_or(Value::Null),
         "wait": download.wait.min(600),
@@ -678,10 +704,11 @@ fn book_folder(s: &Session, account: Id, href: &str) -> Option<Id> {
     s.mailbox.contact_folders.iter().find(|f| f.account == account && f.owner.is_own() && f.remote == href).map(|f| f.id)
 }
 
-/// The address books the contacts homes list: each is a contacts folder here, read-only. Whether
-/// anything changed. One the server no longer lists goes only when the listing is whole, as a
-/// calendar does: it said it went to its end, nothing was capped, and every address book in it
-/// could be held here.
+/// The address books the contacts homes list: each is a contacts folder here, which may be changed
+/// where the server lets the owner change it. Whether anything changed. One the server no longer
+/// lists goes only when the listing is whole, as a calendar does: it said it went to its end,
+/// nothing was capped, and every address book in it could be held here. A contact of one that goes
+/// with a change made here not yet sent is kept on this computer, and that is said.
 fn take_books(s: &mut Session, account: Id, email: &str, listing: &DavListing, ok_collection: &dyn Fn(&str) -> bool, took: &mut Took) -> bool {
     let mut changed = false;
     let mut whole = listing.books_complete && !listing.capped && listing.address_books.len() <= DavServer::MAX_COLLECTIONS;
@@ -706,7 +733,8 @@ fn take_books(s: &mut Session, account: Id, email: &str, listing: &DavListing, o
             .unwrap_or_default();
         if !gone.is_empty() {
             let folders = s.mailbox.contact_folders.len();
-            drop_books(&mut s.mailbox, account, &gone);
+            let (_, said) = drop_books(&mut s.mailbox, account, &gone);
+            took.said.extend(said);
             took.books += folders.saturating_sub(s.mailbox.contact_folders.len());
             if let Ok(a) = s.mailbox.account_mut(account)
                 && let Some(d) = a.dav.as_mut()
@@ -804,6 +832,9 @@ fn take_book_read(
     let mut cards: Vec<RemoteContact> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     let mut named: HashSet<&str> = HashSet::new();
+    // (The addresses whose new version was read as a card: only those are taken to be what the
+    // server has now. One that wasn't stays as it was, its card too.)
+    let mut taken: HashSet<&str> = HashSet::new();
     for change in read.changes.iter().take(MAX_CHANGES) {
         if !within(collection, &change.href) {
             took.skipped += 1;
@@ -827,6 +858,7 @@ fn take_book_read(
         let mut remote = RemoteContact::of(&card);
         (remote.id, remote.change_key) = (change.href.clone(), change.etag.clone());
         cards.push(remote);
+        taken.insert(change.href.as_str());
     }
     // What a whole listing of the address book doesn't name is gone.
     if let Some(members) = read.members.as_ref().filter(|m| m.len() <= MAX_RESOURCES) {
@@ -866,7 +898,7 @@ fn take_book_read(
     // after a day.
     let here: HashSet<String> =
         s.mailbox.contacts.values().filter(|c| c.folder == folder && c.origin.account == account).map(|c| c.origin.id.clone()).collect();
-    for change in read.changes.iter().take(MAX_CHANGES).filter(|c| !c.gone && c.raw.is_some() && within(collection, &c.href)) {
+    for change in read.changes.iter().take(MAX_CHANGES).filter(|c| taken.contains(c.href.as_str())) {
         remember(s, account, collection, change, now, !here.contains(&change.href));
     }
     if let Some(store) = docs.store() {
@@ -875,7 +907,7 @@ fn take_book_read(
         }
         // (A card is never past, as an event can be: it goes only when the documents of events
         // that ended make no room for it.)
-        for change in read.changes.iter().take(MAX_CHANGES).filter(|c| !c.gone && within(collection, &c.href) && here.contains(&c.href)) {
+        for change in read.changes.iter().take(MAX_CHANGES).filter(|c| taken.contains(c.href.as_str()) && here.contains(&c.href)) {
             store.drop_one(&change.href);
             if let Some(raw) = change.raw.as_deref().filter(|r| r.len() <= MAX_READ) {
                 store.keep(&change.href, raw, i64::MAX, &|| ends_of(s, account, offset_at));
@@ -887,33 +919,48 @@ fn take_book_read(
 
 /// Drops the contacts folders of `account` that are its server's address books at `hrefs`, with
 /// the contacts the server gave. One with a change made here not yet sent is kept on this computer
-/// (never lost), as when any server's address book goes. Only the account's own folders whose
-/// address is one of `hrefs` are looked at: another server's folders of the account (its JMAP or
-/// Exchange server's) are never touched. Whether anything changed.
-fn drop_books(mailbox: &mut Mailbox, account: Id, hrefs: &HashSet<String>) -> bool {
-    let gone: HashSet<Id> = mailbox
+/// (never lost), as when any server's address book goes, with a line that says so (the first few).
+/// Only the account's own folders whose address is one of `hrefs` are looked at: another server's
+/// folders of the account (its JMAP or Exchange server's) are never touched. Whether anything
+/// changed, and the lines.
+fn drop_books(mailbox: &mut Mailbox, account: Id, hrefs: &HashSet<String>) -> (bool, Vec<String>) {
+    let gone: HashMap<Id, String> = mailbox
         .contact_folders
         .iter()
         .filter(|f| f.account == account && f.owner.is_own() && !f.remote.is_empty() && hrefs.contains(&f.remote))
-        .map(|f| f.id)
+        .map(|f| (f.id, f.name.clone()))
         .collect();
     if gone.is_empty() {
-        return false;
+        return (false, Vec::new());
     }
     let kept: HashSet<Id> =
-        mailbox.contact_changes.iter().filter(|c| gone.contains(&c.folder) && c.kind != ContactChangeKind::Delete).map(|c| c.contact).collect();
-    mailbox.contact_changes.retain(|c| !gone.contains(&c.folder));
-    mailbox.contact_folders.retain(|f| !gone.contains(&f.id));
-    let contacts: Vec<Id> = mailbox.contacts.values().filter(|c| gone.contains(&c.folder)).map(|c| c.id).collect();
-    for id in contacts {
+        mailbox.contact_changes.iter().filter(|c| gone.contains_key(&c.folder) && c.kind != ContactChangeKind::Delete).map(|c| c.contact).collect();
+    mailbox.contact_changes.retain(|c| !gone.contains_key(&c.folder));
+    mailbox.contact_folders.retain(|f| !gone.contains_key(&f.id));
+    let contacts: Vec<(Id, Id)> = mailbox.contacts.values().filter(|c| gone.contains_key(&c.folder)).map(|c| (c.id, c.folder)).collect();
+    let mut lines = Vec::new();
+    for (id, folder) in contacts {
         if !kept.contains(&id) {
             let _ = mailbox.remove_contact(id);
-        } else if let Ok(c) = mailbox.contact_mut(id) {
+            continue;
+        }
+        let name = super::contacts_remote::called(mailbox.contact(id));
+        if let Ok(c) = mailbox.contact_mut(id) {
             (c.folder, c.origin) = (0, Origin::default());
         }
+        if lines.len() < MAX_KEPT_LINES {
+            let folder = gone.get(&folder).cloned().unwrap_or_default();
+            lines.push(
+                said!("{name} is kept on this computer: {folder} is no longer on the server, and the change made here couldn't go up.", name, folder)
+                    .to_string(),
+            );
+        }
     }
-    true
+    (true, lines)
 }
+
+/// Most lines said for contacts kept on this computer as their address book goes.
+const MAX_KEPT_LINES: usize = 10;
 
 // ---- contacts up (CardDAV) ------------------------------------------------------------------
 
@@ -947,6 +994,7 @@ pub fn book_upload(s: &Session, account: Id) -> Result<DavCards, CmdError> {
     let held = super::contacts_move::held_deletions(mailbox);
     let mut ops: Vec<ContactOp> = Vec::new();
     let mut cards: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for change in mailbox.contact_changes.iter().filter(|c| c.account == account && c.next_try <= now && c.unconfirmed == 0) {
         if ops.len() >= MAX_CONTACT_OPS {
             break;
@@ -958,18 +1006,26 @@ pub fn book_upload(s: &Session, account: Id) -> Result<DavCards, CmdError> {
             continue;
         };
         let base_key = || change.base.as_deref().map(|b| b.origin.change_key.clone()).unwrap_or_default();
+        let mut name = String::new();
         let (values, fields, card) = match (change.kind, mailbox.contact(change.contact)) {
             (ContactChangeKind::Create, Some(c)) => {
-                let mut made = c.clone();
-                if !plain_uid(&made.uid) {
-                    made.uid = stable_uid(s.path.as_deref(), &owner.email, c.id);
-                }
+                // (Under the contact's own UID when it has one; under MailCraft's name for it
+                // either way, so that a card already there can only be an earlier try's.)
+                name = stable_uid(s.path.as_deref(), &owner.email, c.id);
+                let uid = if c.uid.trim().is_empty() { name.clone() } else { c.uid.clone() };
+                let made = Contact { uid, ..sendable(c) };
                 (RemoteContact::of(c), ContactField::ALL.into_iter().collect(), mailcraft_vcard::write(&[&made]))
             }
             (ContactChangeKind::Change, Some(c)) if !change.fields.is_empty() && !change.remote.is_empty() => {
                 let mut values = RemoteContact::of(c);
                 values.change_key = base_key();
-                let card = changed_card(s.path.as_deref(), account, &change.remote, change.base.as_deref(), c).unwrap_or_default();
+                let card = match changed_card(s.path.as_deref(), account, &change.remote, change.base.as_deref(), c) {
+                    Card::Patched(card) => card,
+                    // (Not kept here: it waits, and the next read fetches the server's card again
+                    // ([`request`]), so that it is written into that.)
+                    Card::NotKept => continue,
+                    Card::Unwritable => String::new(),
+                };
                 (values, change.fields.clone(), card)
             }
             (ContactChangeKind::Delete, _) if !change.remote.is_empty() => {
@@ -987,34 +1043,51 @@ pub fn book_upload(s: &Session, account: Id) -> Result<DavCards, CmdError> {
             values,
         });
         cards.push(card);
+        names.push(name);
     }
-    Ok(DavCards { upload: ContactsUpload { ops, ..Default::default() }.for_account(owner), cards })
+    Ok(DavCards { upload: ContactsUpload { ops, ..Default::default() }.for_account(owner), cards, names })
+}
+
+/// A contact as a server is sent it: without what is kept here alone (its keys, whether it is a
+/// favourite), as for an edit ([`changed_card`]). Sending those off the computer would be new.
+fn sendable(c: &Contact) -> Contact {
+    Contact { keys: Vec::new(), favorite: false, ..c.clone() }
+}
+
+/// What a change's card came to.
+enum Card {
+    /// The server's own card with what changed here written into it.
+    Patched(String),
+    /// The server's card isn't kept here now (a mailbox file that has a place for it): it is read
+    /// again before the change goes.
+    NotKept,
+    /// It can't be written without losing what the card holds (another vCard version than the
+    /// writer's, a second card, a changed UID), or there is nowhere to keep cards.
+    Unwritable,
 }
 
 /// The server's own card for `href` with only what was changed here replaced: what differs
-/// between the writer's text of the server's copy (`base`) and of the contact now. `None` when the
-/// card isn't kept here or can't be edited so (another vCard version than the writer's, a second
-/// card, a changed UID: [`mailcraft_dav::document::patch`] refuses rather than lose anything).
-fn changed_card(file: Option<&std::path::Path>, account: Id, href: &str, base: Option<&Contact>, now: &Contact) -> Option<String> {
-    let original = raw::read(file?, account, href)?;
+/// between the writer's text of the server's copy (`base`) and of the contact now ([`Card`]).
+/// [`mailcraft_dav::document::patch`] refuses rather than lose anything the card holds.
+fn changed_card(file: Option<&std::path::Path>, account: Id, href: &str, base: Option<&Contact>, now: &Contact) -> Card {
+    let Some(file) = file else { return Card::Unwritable };
+    let Some(original) = raw::read(file, account, href) else { return Card::NotKept };
+    let Some(base) = base else { return Card::Unwritable };
     // Both under the server's card's own UID, which an edit never changes; and without what the
     // server's copy can't have, as a server's contact comes in (never written by an edit, and
     // never taken for one).
     let uid = mailcraft_vcard::parse(&original).into_iter().next().map(|c| c.uid).unwrap_or_default();
-    let bare = |c: &Contact| Contact { uid: uid.clone(), keys: Vec::new(), favorite: false, ..c.clone() };
-    let (before, after) = (bare(base?), bare(now));
+    let bare = |c: &Contact| Contact { uid: uid.clone(), ..sendable(c) };
+    let (before, after) = (bare(base), bare(now));
     let before = mailcraft_vcard::write(&[&before]);
     let after = mailcraft_vcard::write(&[&after]);
-    mailcraft_dav::document::patch(&original, &before, &after, mailcraft_dav::document::Component::Card).ok()
+    match mailcraft_dav::document::patch(&original, &before, &after, mailcraft_dav::document::Component::Card) {
+        Ok(card) => Card::Patched(card),
+        Err(_) => Card::Unwritable,
+    }
 }
 
-/// Whether `uid` can name a resource as it is: plain letters, digits, `-`, `_` and `.`, not too
-/// long, not starting with a dot.
-fn plain_uid(uid: &str) -> bool {
-    !uid.is_empty() && uid.len() <= 64 && !uid.starts_with('.') && uid.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-/// A UID for a new contact that has none: the same at every try (64-bit FNV-1a of the mailbox
+/// MailCraft's name for a new contact's card (and its UID when it has none): the same at every try (64-bit FNV-1a of the mailbox
 /// file, the account and the contact's id), so that a card whose answer was lost is never made
 /// twice under two names.
 fn stable_uid(file: Option<&std::path::Path>, email: &str, contact: Id) -> String {
@@ -1407,7 +1480,7 @@ pub(crate) fn text_size(e: &Event) -> usize {
 /// The kept documents, where there is a place to keep them.
 #[cfg(not(target_arch = "wasm32"))]
 mod raw {
-    pub(super) use crate::dav_raw::{Store, name_of, read, sweep};
+    pub(super) use crate::dav_raw::{Store, has, name_of, read, sweep};
 }
 
 /// Without a folder to keep them in (the browser): none is kept.
@@ -1431,5 +1504,8 @@ mod raw {
     pub(super) fn sweep(_: &Path, _: u64, _: &HashSet<String>) {}
     pub(super) fn read(_: &Path, _: u64, _: &str) -> Option<String> {
         None
+    }
+    pub(super) fn has(_: &Path, _: u64, _: &str) -> bool {
+        false
     }
 }

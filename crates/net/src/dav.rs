@@ -197,7 +197,7 @@ struct Site {
 /// What a listing says of one calendar or address book besides what the engine keeps.
 struct Found {
     /// Its address, name and the owner's rights (for an address book, no colour or components).
-    calendar: DavCalendar,
+    collection: DavCalendar,
     ctag: Option<String>,
     token: Option<String>,
     /// Whether the server offers `sync-collection` for it, when it said what it offers (a
@@ -310,17 +310,21 @@ pub fn send_cards(ask: &DavAsk, cards: &DavCards, passwords: Passwords<'_>) -> (
 /// Put up `cards` through `x`, one op at a time, each by a request that can only do what it says
 /// (RFC 6352 §6.3.2, RFC 9110 §13.1):
 ///
-/// - **a new contact** by `PUT` of its card to `<UID>.vcf` in its address book with
-///   `If-None-Match: *`, so that nothing there is ever overwritten;
+/// - **a new contact** by `PUT` of its card in its address book, under the name the engine gave it
+///   (MailCraft's own for that contact, the same at every try), with `If-None-Match: *`, so that
+///   nothing there is ever overwritten. A card already under that name is the one an earlier try
+///   made, whose answer was lost: it is taken as made there.
 /// - **a change** by `PUT` of the card with `If-Match` and the ETag the change was made on: what
 ///   the server changed since is never written over (412, and the server's copy stands);
 /// - **a deletion** by `DELETE` with `If-Match` alike.
 ///
 /// Nothing is sent without an ETag to match, nor for a change that came without its card, nor to
-/// an address outside the account's address books; a write is never sent on to where a redirect
-/// points, and never tried twice in one run. The password goes as for a read: only in answer to
-/// the origin's own challenge. A run that is stopped (no answer, the sign-in refused, the server
-/// busy) says so of the op it was on, and leaves the rest to wait.
+/// an address book the request doesn't name as one of the account's (`ask.collections`); a write
+/// is never sent on to where a redirect points, and never tried twice in one run. The password
+/// goes as for a read: only in answer to the origin's own challenge. A run that stops says so of
+/// the op it was on only when that op may have gone (no answer) or the server said to wait (as a
+/// 429: it took nothing); one stopped before anything went (a certificate, a sign-in this can't
+/// do, the run's limits) leaves it, and the rest, to wait as they were.
 pub fn push_cards(ask: &DavAsk, cards: &DavCards, passwords: Passwords<'_>, x: &dyn HttpExchange, now: i64, limits: &Limits) -> DavCardsSent {
     let mut out = DavCardsSent {
         uploaded: ContactsUploaded { account: cards.upload.account, email: cards.upload.email.clone(), ..Default::default() },
@@ -331,26 +335,50 @@ pub fn push_cards(ask: &DavAsk, cards: &DavCards, passwords: Passwords<'_>, x: &
     if run.homes_of(&ask.contact_homes).0.is_empty() {
         return out;
     }
+    // (The address books the request knows as the account's: nothing goes to any other.)
+    let books: HashSet<&str> = ask.collections.iter().filter(|c| c.contacts).map(|c| c.href.as_str()).collect();
     for (at, op) in cards.upload.ops.iter().enumerate().take(MAX_CONTACT_OPS) {
         let card = cards.cards.get(at).map_or("", String::as_str);
-        match run.put_card(op, card) {
+        let name = cards.names.get(at).map_or("", String::as_str);
+        let outcome = if books.contains(op.folder.as_str()) {
+            run.put_card(op, card, name)
+        } else {
+            Ok(ContactOutcome {
+                op: op.clone(),
+                result: ContactResult::Refused,
+                error: "the address book isn't one of this account's".into(),
+                ..Default::default()
+            })
+        };
+        match outcome {
             Ok(outcome) => {
                 out.cards.push(if outcome.result == ContactResult::Done { card.to_string() } else { String::new() });
                 out.uploaded.outcomes.push(outcome);
             }
             Err(problem) => {
-                if problem == DavProblem::WrongPassword {
-                    out.uploaded.token_refused = true;
-                } else {
-                    let retry_after = (problem == DavProblem::Busy).then(|| u32::try_from(run.wait).unwrap_or(u32::MAX));
-                    let error = match problem {
-                        DavProblem::Busy => "the contacts server is busy",
-                        DavProblem::Certificate => "the contacts server's certificate isn't trusted",
-                        DavProblem::NeedsPassword | DavProblem::UnsupportedSignIn => "the contacts server wouldn't sign in",
-                        _ => "no answer from the contacts server",
-                    };
-                    out.uploaded.outcomes.push(ContactOutcome { op: op.clone(), error: error.into(), retry_after, ..Default::default() });
-                    out.cards.push(String::new());
+                let said = |status: u16, error: &str, retry_after: Option<u32>| ContactOutcome {
+                    op: op.clone(),
+                    result: ContactResult::Failed,
+                    status,
+                    error: error.into(),
+                    retry_after,
+                    ..Default::default()
+                };
+                match problem {
+                    DavProblem::WrongPassword => out.uploaded.token_refused = true,
+                    // (The server said to wait: it took nothing, as a 429 says.)
+                    DavProblem::Busy => {
+                        let wait = u32::try_from(run.wait).unwrap_or(u32::MAX);
+                        out.uploaded.outcomes.push(said(429, "the contacts server is busy", Some(wait)));
+                        out.cards.push(String::new());
+                    }
+                    // (No answer once it may have gone: it may have been taken.)
+                    DavProblem::Unreachable => {
+                        out.uploaded.outcomes.push(said(0, "no answer from the contacts server", None));
+                        out.cards.push(String::new());
+                    }
+                    // (Stopped before it went: nothing was sent, and it waits as it was.)
+                    _ => {}
                 }
                 break;
             }
@@ -359,12 +387,9 @@ pub fn push_cards(ask: &DavAsk, cards: &DavCards, passwords: Passwords<'_>, x: &
     out
 }
 
-/// The name a new card is put under: its UID, when that is one plain segment (the engine gives
-/// a card it makes one).
-fn uid_name(card: &str) -> Option<String> {
-    let uid = card.lines().map(str::trim).find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("UID")).map(|(_, v)| v.trim()))?;
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    (!uid.is_empty() && uid.len() <= 64 && !uid.starts_with('.') && uid.chars().all(plain)).then(|| uid.to_string())
+/// Whether `name` can be a new card's resource name as it is: one plain segment.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The entity-tag an answer gave the new version, when it is a strong one (a weak one can't be
@@ -397,9 +422,9 @@ impl<'a> Run<'a> {
     // ---- one card up ------------------------------------------------------------------------
 
     /// One op of [`push_cards`]: what the server made of it, or why the run stops.
-    fn put_card(&mut self, op: &ContactOp, card: &str) -> Result<ContactOutcome, DavProblem> {
+    fn put_card(&mut self, op: &ContactOp, card: &str, name: &str) -> Result<ContactOutcome, DavProblem> {
         let refused = |error: &str| ContactOutcome { op: op.clone(), result: ContactResult::Refused, error: error.into(), ..Default::default() };
-        // (Only an address book of the account's contacts homes, on their origins.)
+        // (Only on an origin of the account's contacts homes, never a Microsoft or Google host.)
         let Some(site) = self.site_of(&op.folder).filter(|_| DavServer::check_home(&op.folder).is_ok()) else {
             return Ok(refused("the address book isn't on this account's contacts server"));
         };
@@ -407,11 +432,12 @@ impl<'a> Run<'a> {
         let (folder, remote, body) = (op.folder.clone(), op.remote.clone(), card.to_string());
         let (url, build): (String, Box<dyn Fn(&Endpoint, &str) -> Result<HttpRequest, RequestError>>) = match op.kind {
             ContactChangeKind::Create => {
-                let Some(name) = uid_name(card) else { return Ok(refused("the new contact's card couldn't be made")) };
-                let url = match self.sites.get(site).map(|held| held.anon.put_create(Kind::AddressBook, &folder, &name, &body)) {
+                let made = plain_name(name) && !card.is_empty();
+                let url = match self.sites.get(site).filter(|_| made).map(|held| held.anon.put_create(Kind::AddressBook, &folder, name, &body)) {
                     Some(Ok((url, _))) => url,
                     _ => return Ok(refused("the new contact's card couldn't be made")),
                 };
+                let name = name.to_string();
                 (url, Box::new(move |ep: &Endpoint, _: &str| ep.put_create(Kind::AddressBook, &folder, &name, &body).map(|(_, request)| request)))
             }
             ContactChangeKind::Change if card.is_empty() => {
@@ -431,24 +457,37 @@ impl<'a> Run<'a> {
         };
         let response = match self.call(site, &url, &*build) {
             Ok(response) => response,
-            // (An address off the address book, or a request that can't be made: nothing went.)
-            Err(Fail::Skip | Fail::TooLarge) => return Ok(refused("it couldn't be sent to the address book")),
+            // (A request that couldn't be made, or an address off the address book: nothing went.)
+            Err(Fail::Skip) => return Ok(refused("it couldn't be sent to the address book")),
+            // (An answer too large to read: it may have been taken. Tried again later, where a
+            // new contact's card already there is taken as made.)
+            Err(Fail::TooLarge) => {
+                return Ok(ContactOutcome { op: op.clone(), error: "the contacts server's answer couldn't be read".into(), ..Default::default() });
+            }
             Err(Fail::Stop(problem)) => return Err(problem),
         };
         let status = response.status();
+        let creating = op.kind == ContactChangeKind::Create;
         let (result, error) = match status {
-            200..=299 => (ContactResult::Done, ""),
+            // A write is never sent on: a redirect is the server's refusal of it.
             300..=399 => (ContactResult::Refused, "the server sent it elsewhere, and a change is never sent on"),
-            404 | 410 => (ContactResult::Gone, ""),
-            412 if op.kind == ContactChangeKind::Create => (ContactResult::Refused, "the address book has a card of that name already"),
+            // The name is MailCraft's own for this contact: a card there is the one an earlier try
+            // made, whose answer was lost.
+            412 if creating => (ContactResult::Done, ""),
             412 => (ContactResult::Refused, "it was changed on the server since: the server's copy is kept"),
-            // (A server that doesn't let the owner change it: there is no permission to ask for.)
+            // (There is no permission to ask a contacts server for, as there is of Microsoft's.)
             403 => (ContactResult::Refused, "the server doesn't let this account change it"),
-            409 | 400 | 413 | 415 => (ContactResult::Refused, "the server refused the card"),
-            _ => (ContactResult::Failed, "the contacts server failed"),
+            // (A card the server won't take, RFC 6352 §6.3.2.1, won't be taken at another try.)
+            409 | 415 => (ContactResult::Refused, "the server refused the card"),
+            _ => match ContactResult::of_status(op.kind, status) {
+                Some(ContactResult::Done) => (ContactResult::Done, ""),
+                Some(ContactResult::Gone) => (ContactResult::Gone, ""),
+                Some(ContactResult::Refused | ContactResult::Denied) => (ContactResult::Refused, "the server refused the card"),
+                Some(ContactResult::Failed) | None => (ContactResult::Failed, "the contacts server failed"),
+            },
         };
-        let remote = if result == ContactResult::Done && op.kind == ContactChangeKind::Create { url } else { String::new() };
-        let change_key = if result == ContactResult::Done { strong_etag(&response) } else { String::new() };
+        let remote = if result == ContactResult::Done && creating { url } else { String::new() };
+        let change_key = if result == ContactResult::Done && status != 412 { strong_etag(&response) } else { String::new() };
         Ok(ContactOutcome { op: op.clone(), result, remote, change_key, status, error: error.into(), retry_after: None })
     }
 
@@ -507,7 +546,7 @@ impl<'a> Run<'a> {
                     Ok(listed) => {
                         *whole &= listed.whole;
                         for item in listed.found {
-                            if found.iter().all(|have| have.calendar.href != item.calendar.href) {
+                            if found.iter().all(|have| have.collection.href != item.collection.href) {
                                 if found.len() >= DavServer::MAX_COLLECTIONS {
                                     listing.capped = true;
                                 } else {
@@ -529,11 +568,11 @@ impl<'a> Run<'a> {
             }
             listing.complete = calendars_whole && !listing.capped;
             listing.books_complete = books_whole && !listing.capped;
-            listing.calendars = found.iter().filter(|f| !f.contacts).map(|f| f.calendar.clone()).collect();
+            listing.calendars = found.iter().filter(|f| !f.contacts).map(|f| f.collection.clone()).collect();
             listing.address_books = found
                 .iter()
                 .filter(|f| f.contacts)
-                .map(|f| DavAddressBook { href: f.calendar.href.clone(), name: f.calendar.name.clone(), read_only: f.calendar.read_only })
+                .map(|f| DavAddressBook { href: f.collection.href.clone(), name: f.collection.name.clone(), read_only: f.collection.read_only })
                 .collect();
             out.listing = Some(listing);
         }
@@ -547,12 +586,12 @@ impl<'a> Run<'a> {
                 .iter()
                 // (A calendar the engine has no room for is not read: it would be read whole at
                 // every run, and none of it kept.)
-                .filter(|f| f.contacts || !ask.no_room || known.contains_key(f.calendar.href.as_str()))
+                .filter(|f| f.contacts || !ask.no_room || known.contains_key(f.collection.href.as_str()))
                 .map(|f| {
                     let mut ask = known
-                        .get(f.calendar.href.as_str())
+                        .get(f.collection.href.as_str())
                         .map(|c| (*c).clone())
-                        .unwrap_or_else(|| DavAskCollection { href: f.calendar.href.clone(), ..Default::default() });
+                        .unwrap_or_else(|| DavAskCollection { href: f.collection.href.clone(), ..Default::default() });
                     // (What it is, the listing says: the home it is under.)
                     ask.contacts = f.contacts;
                     (ask, Some(f))
@@ -1086,7 +1125,7 @@ struct Listed {
 
 fn found_of(entry: &Entry, contacts: bool) -> Found {
     Found {
-        calendar: DavCalendar {
+        collection: DavCalendar {
             href: entry.href.clone(),
             name: entry.display_name.clone().unwrap_or_default(),
             color: if contacts { None } else { entry.color.map(|[r, g, b]| Rgb(r, g, b)) },

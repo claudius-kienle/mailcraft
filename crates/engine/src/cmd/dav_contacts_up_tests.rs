@@ -130,8 +130,15 @@ fn a_new_contact_in_an_address_book_goes_up_as_a_card_of_its_own_under_a_uid_tha
     let made = up["cards"][0].as_str().unwrap().to_string();
     assert!(made.starts_with("BEGIN:VCARD") && made.contains("FN:Grace Hopper") && made.contains("grace@example.net"), "{made}");
     let uid = made.lines().find(|l| l.starts_with("UID:")).unwrap().to_string();
-    assert!(uid.starts_with("UID:mailcraft-"), "{uid}");
-    assert_eq!(f.up()["cards"][0].as_str().unwrap(), made, "asked again, the same card and name: never made twice");
+    let name = up["names"][0].as_str().unwrap().to_string();
+    assert!(name.starts_with("mailcraft-"), "MailCraft's own name for it: {name}");
+    assert_eq!(uid, format!("UID:{name}"), "and its UID, as it had none");
+    let again = f.up();
+    assert_eq!(
+        (again["cards"][0].as_str().unwrap(), again["names"][0].as_str().unwrap()),
+        (made.as_str(), name.as_str()),
+        "asked again, the same card and name: never made twice"
+    );
     // Nothing goes up for a contact of a read-only address book, nor of this computer.
     assert!(f.s.run("people.new", &json!({"first": "Tim", "folder": f.folder(DIRECTORY)})).is_err());
 }
@@ -217,4 +224,125 @@ fn a_sent_card_outside_the_accounts_address_books_is_never_kept() {
         &json!({"result": {"account": f.id, "email": "ada@example.org", "outcomes": [outcome]}, "cards": [up["cards"][0]]}),
     );
     assert!(f.kept(elsewhere).is_none());
+}
+
+#[test]
+fn a_new_card_keeps_the_contacts_own_uid_and_takes_nothing_kept_here_alone() {
+    let mut f = fixture("create-own");
+    let book = f.folder(BOOK);
+    let grace = f.s.run("people.new", &json!({"first": "Grace", "folder": book})).unwrap()["id"].as_u64().unwrap();
+    if let Ok(c) = f.s.mailbox.contact_mut(grace) {
+        c.uid = "grace-from-elsewhere".into();
+        c.favorite = true;
+        c.keys.push(mailcraft_model::ContactKey { data: vec![1, 2, 3], ..Default::default() });
+    }
+    let up = f.up();
+    let made = up["cards"][0].as_str().unwrap();
+    assert!(made.contains("UID:grace-from-elsewhere"), "{made}");
+    assert!(up["names"][0].as_str().unwrap().starts_with("mailcraft-"), "the name is MailCraft's either way");
+    assert!(!made.contains("KEY") && !made.to_ascii_uppercase().contains("FAVORITE"), "nothing newly sent off the computer: {made}");
+}
+
+#[test]
+fn a_change_whose_servers_card_is_not_kept_waits_and_its_address_book_is_read_again() {
+    let mut f = fixture("not-kept");
+    let ada = f.ada();
+    let href = format!("{BOOK}ada.vcf");
+    // (The cache lost it: a file cleared by hand, a crash before it was written.)
+    crate::dav_raw::drop_one(&f.file, f.id, &href);
+    f.s.run("people.edit", &json!({"id": ada, "first": "Augusta"})).unwrap();
+    assert_eq!(f.up()["ops"], json!([]), "nothing goes without the server's own card to write into");
+    let ask = f.s.run("sync.davRequest", &json!({})).unwrap();
+    let asked = ask["ask"]["collections"].as_array().unwrap().iter().find(|c| c["href"] == BOOK).unwrap().clone();
+    assert_eq!((asked["syncToken"].clone(), asked["ctag"].clone()), (json!(""), json!("")), "listed afresh");
+    assert!(!asked["known"].as_array().unwrap().iter().any(|k| k["href"] == href.as_str()), "and the card fetched again");
+    // Read again: it is kept, the change still waits, and goes written into it.
+    let change = DavChange { href: href.clone(), etag: "\"1\"".into(), raw: Some(card("Ada", "")), gone: false };
+    f.apply(
+        None,
+        vec![DavRead {
+            href: BOOK.into(),
+            state: DavReadState::Read,
+            complete: true,
+            members: Some(vec![href.clone()]),
+            changes: vec![change],
+            ..Default::default()
+        }],
+    );
+    assert_eq!(f.s.mailbox.contact(ada).unwrap().first, "Augusta", "the change made here stands");
+    let up = f.up();
+    assert!(up["cards"][0].as_str().unwrap().contains("N:Lovelace;Augusta;;;") && up["cards"][0].as_str().unwrap().contains("X-OTHER-APP"));
+}
+
+#[test]
+fn a_new_version_that_is_no_card_leaves_the_contact_and_its_card_as_they_were() {
+    let mut f = fixture("unreadable");
+    let href = format!("{BOOK}ada.vcf");
+    let page = DavChange { href: href.clone(), etag: "\"7\"".into(), raw: Some("<html>Service unavailable</html>".into()), gone: false };
+    f.apply(None, vec![DavRead { href: BOOK.into(), state: DavReadState::Read, complete: false, changes: vec![page], ..Default::default() }]);
+    assert_eq!(f.s.mailbox.contact(f.ada()).unwrap().first, "Ada");
+    assert_eq!(f.kept(&href).as_deref(), Some(card("Ada", "").as_str()), "the server's card kept, not the error page");
+    // And that version is named as here, so that it isn't fetched at every run.
+    let ask = f.s.run("sync.davRequest", &json!({})).unwrap();
+    let asked = ask["ask"]["collections"].as_array().unwrap().iter().find(|c| c["href"] == BOOK).unwrap().clone();
+    assert!(asked["known"].as_array().unwrap().iter().any(|k| k["href"] == href.as_str() && k["etag"] == "\"7\""), "{asked}");
+}
+
+#[test]
+fn an_address_book_that_goes_while_a_change_in_it_waits_keeps_the_contact_on_this_computer_and_says_so() {
+    let mut f = fixture("book-goes");
+    let ada = f.ada();
+    f.s.run("people.edit", &json!({"id": ada, "first": "Augusta"})).unwrap();
+    let only_directory = DavListing {
+        address_books: vec![DavAddressBook { href: DIRECTORY.into(), name: "Directory".into(), read_only: true }],
+        books_complete: true,
+        ..Default::default()
+    };
+    let said = f.apply(Some(only_directory), vec![]);
+    let kept = f.s.mailbox.contact(ada).expect("never lost");
+    assert_eq!((kept.folder, kept.first.as_str(), kept.origin.id.as_str()), (0, "Augusta", ""), "on this computer, as changed here");
+    assert!(said["messages"][0].as_str().is_some_and(|m| m.contains("Ada Lovelace") && m.contains("People")), "named as the list shows it: {said}");
+    assert!(f.s.mailbox.contact_changes.is_empty());
+}
+
+#[test]
+fn a_listing_cut_short_or_capped_removes_no_address_book() {
+    let mut f = fixture("capped");
+    for listing in [
+        DavListing { address_books: vec![], books_complete: false, ..Default::default() },
+        DavListing { address_books: vec![], books_complete: true, capped: true, ..Default::default() },
+    ] {
+        f.apply(Some(listing), vec![]);
+        assert!(f.s.mailbox.contact_folders.iter().any(|x| x.remote == BOOK), "kept");
+    }
+    assert_eq!(f.s.mailbox.contact(f.ada()).unwrap().first, "Ada");
+}
+
+#[test]
+fn a_whole_listing_never_touches_the_accounts_folders_of_another_server() {
+    let mut f = fixture("other-server");
+    // A folder of the account's that another server keeps (its JMAP server's), with a contact.
+    let other = mailcraft_model::remote::ContactsDownload {
+        account: f.id,
+        email: "ada@example.org".into(),
+        folder: Some(mailcraft_model::contact_sync::RemoteContactFolder {
+            id: "jmap-book-1".into(),
+            name: "Theirs".into(),
+            writable: true,
+            ..Default::default()
+        }),
+        contacts: vec![mailcraft_model::remote::RemoteContact { id: "c1".into(), first: "Tim".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    super::contacts_remote::merge_contacts(&mut f.s.mailbox, &other).unwrap();
+    let theirs = f.folder("jmap-book-1");
+    let tim = f.s.mailbox.contacts.values().find(|c| c.first == "Tim").unwrap().id;
+    f.s.run("people.edit", &json!({"id": tim, "first": "Timothy"})).unwrap();
+    // Every address book gone from the contacts homes: the other server's folder stays.
+    f.apply(Some(DavListing { books_complete: true, ..Default::default() }), vec![]);
+    assert!(f.s.mailbox.contact_folders.iter().any(|x| x.id == theirs));
+    assert!(f.s.mailbox.contact(tim).is_some_and(|c| c.folder == theirs));
+    // And its change goes by its own server's host, never the DAV one.
+    assert_eq!(f.up()["ops"], json!([]));
+    assert_eq!(f.s.run("sync.contactChanges", &json!({"account": f.id})).unwrap()["ops"].as_array().map(Vec::len), Some(1));
 }

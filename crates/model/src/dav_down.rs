@@ -284,9 +284,13 @@ pub struct DavCards {
     pub upload: crate::contact_sync::ContactsUpload,
     /// For each op, in order: the card it puts (a new contact's, or the server's own card with only
     /// the fields changed here replaced). Empty for a deletion, and for a change that can't be
-    /// written that way (the server's card isn't kept here, or isn't one that can be edited
-    /// without losing what it holds): the host refuses that one, and nothing is sent for it.
+    /// written that way (the server's card isn't one that can be edited without losing what it
+    /// holds, or there is nowhere to keep cards): the host refuses that one, and nothing is sent.
     pub cards: Vec<String>,
+    /// For each op, in order: the name a new contact's card is put under, MailCraft's own for that
+    /// contact and the same at every try (so that a card already under it is the one an earlier
+    /// try made); empty for any other op.
+    pub names: Vec<String>,
 }
 
 impl std::fmt::Debug for DavCards {

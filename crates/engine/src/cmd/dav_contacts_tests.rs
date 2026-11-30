@@ -108,7 +108,7 @@ fn it_asks_for_the_contacts_homes_and_the_cards_it_holds() {
 }
 
 #[test]
-fn a_first_read_makes_a_read_only_contacts_folder_and_a_contact_for_each_card() {
+fn a_first_read_makes_a_contacts_folder_and_a_contact_for_each_card() {
     let (mut s, id) = session();
     let said = apply(
         &mut s,

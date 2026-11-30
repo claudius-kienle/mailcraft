@@ -125,6 +125,6 @@ fn a_change_the_server_refused_is_put_back_and_the_owner_is_told_once() {
     assert_eq!(a.session.mailbox.contact(contact).unwrap().first, "Ada");
     assert!(a.session.mailbox.contact_changes.is_empty());
     let said = a.status_msg.as_ref().map(|(text, _)| text.clone()).unwrap_or_default();
-    assert!(said.contains("Augusta") || said.contains("Ada"), "the owner is told, naming the contact: {said:?}");
+    assert!(said.contains("Ada Lovelace"), "the owner is told, naming the contact as the list does: {said:?}");
     assert!(!said.contains("dav.example.org"), "and nothing of the server: {said:?}");
 }

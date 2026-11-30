@@ -990,12 +990,23 @@ fn apply_contact_changes_command(s: &mut Session, v: &Value) -> CmdResult {
     let result = v.get("result").cloned().ok_or_else(|| bad("`result` is required"))?;
     let uploaded: ContactsUploaded = serde_json::from_value(result)
         .map_err(|e| bad(format!("`result`: {}", e.to_string().chars().filter(|c| !c.is_control()).take(MAX_SHOWN).collect::<String>())))?;
-    // The cards a CardDAV server took, beside the outcomes: kept as its own from now on.
-    if let Some(cards) = v.get("cards") {
-        let cards: Vec<String> = serde_json::from_value(cards.clone()).map_err(|_| bad("`cards` is a list of strings"))?;
+    // The cards a CardDAV server took, beside the outcomes: one for each outcome at most, and one
+    // larger than a card is read is none. Kept as the server's own once the answer is taken in.
+    let cards: Option<Vec<String>> = match v.get("cards") {
+        None => None,
+        Some(Value::Array(list)) => Some(
+            list.iter()
+                .take(mailcraft_model::contact_sync::MAX_CONTACT_OPS)
+                .map(|card| card.as_str().filter(|c| c.len() <= mailcraft_model::dav_down::MAX_READ).unwrap_or_default().to_string())
+                .collect(),
+        ),
+        Some(_) => return Err(bad("`cards` is a list of strings")),
+    };
+    let applied = apply_contact_outcomes(s, &uploaded)?;
+    if let Some(cards) = cards {
         super::dav_sync::keep_sent_cards(s, &uploaded, &cards);
     }
-    Ok(apply_contact_outcomes(s, &uploaded)?.json())
+    Ok(applied.json())
 }
 
 #[cfg(test)]
