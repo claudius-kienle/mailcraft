@@ -52,10 +52,10 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("sync.contactChanges", "Contact Changes to Send", "Send / Receive", contact_changes_command)
             .pure()
-            .params(r#"{"account": number} — what that account's server is to be told now of contacts made, changed or deleted here, oldest first: {"account", "email", "ops": [{"kind": "create"|"change"|"delete", "contact": number, "remote"?: string, "folder"?: string (the server's folder; none: the main one), "owner"?: {"mailbox": address} | {"person": address} (none: the account's own), "fields"?: ["displayName"|"first"|"middle"|"last"|"nickname"|"company"|"title"|"department"|"emails"|"phones"|"addresses"|"websites"|"birthday"|"notes"|"categories"] (only these are written), "values": RemoteContact}]} — changes of a folder that may only be read now, and a new contact the server said it made without saying its id, are held"#),
+            .params(r#"{"account": number, "dav"?: bool (its CardDAV address books instead: each op with the card it puts, beside them in `cards`)} — what that account's server is to be told now of contacts made, changed or deleted here, oldest first: {"account", "email", "ops": [{"kind": "create"|"change"|"delete", "contact": number, "remote"?: string, "folder"?: string (the server's folder; none: the main one), "owner"?: {"mailbox": address} | {"person": address} (none: the account's own), "fields"?: ["displayName"|"first"|"middle"|"last"|"nickname"|"company"|"title"|"department"|"emails"|"phones"|"addresses"|"websites"|"birthday"|"notes"|"categories"] (only these are written), "values": RemoteContact}]} — changes of a folder that may only be read now, and a new contact the server said it made without saying its id, are held"#),
         CommandSpec::new("sync.applyContactChanges", "Apply Sent Contact Changes", "Send / Receive", apply_contact_changes_command)
             .pure()
-            .params(r#"{"result": ContactsUploaded} — what a host heard from the server: {"account": number, "email"?: string, "outcomes": [{"op": ContactOp, "result": "done"|"gone"|"refused"|"denied"|"failed", "remote"?: string, "changeKey"?: string, "status"?: number, "error"?: string, "retryAfter"?: seconds}], "tokenRefused"?: bool} — answers {"done", "refused", "failed", "denied", "waiting", "messages": [string]}"#),
+            .params(r#"{"result": ContactsUploaded, "cards"?: [string] (from a CardDAV server: the card each outcome put, kept as the server's own)} — what a host heard from the server: {"account": number, "email"?: string, "outcomes": [{"op": ContactOp, "result": "done"|"gone"|"refused"|"denied"|"failed", "remote"?: string, "changeKey"?: string, "status"?: number, "error"?: string, "retryAfter"?: seconds}], "tokenRefused"?: bool} — answers {"done", "refused", "failed", "denied", "waiting", "messages": [string]}"#),
     ]
 }
 
@@ -629,7 +629,13 @@ pub fn contact_upload(s: &Session, account: Id) -> Result<ContactsUpload, CmdErr
         if change.kind == ContactChangeKind::Delete && held.contains(&change.contact) {
             continue;
         }
-        let Some(folder) = mailbox.contact_folder(change.folder).filter(|f| f.account == account && f.writable) else { continue };
+        // (A change in one of the account's CardDAV address books goes up by the DAV host, with its
+        // card: [`super::dav_sync::book_upload`]. Never by the account's other server.)
+        let Some(folder) =
+            mailbox.contact_folder(change.folder).filter(|f| f.account == account && f.writable && !super::dav_sync::is_book(mailbox, f))
+        else {
+            continue;
+        };
         let contact = mailbox.contact(change.contact);
         let (values, fields) = match (change.kind, contact) {
             (ContactChangeKind::Create, Some(c)) => (RemoteContact::of(c), ContactField::ALL.into_iter().collect()),
@@ -1009,6 +1015,9 @@ pub(crate) fn drop_gone_folders(mailbox: &mut Mailbox, account: Id, listed: &[Jm
 
 fn contact_changes_command(s: &mut Session, v: &Value) -> CmdResult {
     let account = p::req_id(v, "account")?;
+    if v.get("dav").and_then(Value::as_bool) == Some(true) {
+        return serde_json::to_value(super::dav_sync::book_upload(s, account)?).map_err(|e| fail(e.to_string()));
+    }
     serde_json::to_value(contact_upload(s, account)?).map_err(|e| fail(e.to_string()))
 }
 
@@ -1016,7 +1025,23 @@ fn apply_contact_changes_command(s: &mut Session, v: &Value) -> CmdResult {
     let result = v.get("result").cloned().ok_or_else(|| bad("`result` is required"))?;
     let uploaded: ContactsUploaded = serde_json::from_value(result)
         .map_err(|e| bad(format!("`result`: {}", e.to_string().chars().filter(|c| !c.is_control()).take(MAX_SHOWN).collect::<String>())))?;
-    Ok(apply_contact_outcomes(s, &uploaded)?.json())
+    // The cards a CardDAV server took, beside the outcomes: one for each outcome at most, and one
+    // larger than a card is read is none. Kept as the server's own once the answer is taken in.
+    let cards: Option<Vec<String>> = match v.get("cards") {
+        None => None,
+        Some(Value::Array(list)) => Some(
+            list.iter()
+                .take(mailcraft_model::contact_sync::MAX_CONTACT_OPS)
+                .map(|card| card.as_str().filter(|c| c.len() <= mailcraft_model::dav_down::MAX_READ).unwrap_or_default().to_string())
+                .collect(),
+        ),
+        Some(_) => return Err(bad("`cards` is a list of strings")),
+    };
+    let applied = apply_contact_outcomes(s, &uploaded)?;
+    if let Some(cards) = cards {
+        super::dav_sync::keep_sent_cards(s, &uploaded, &cards);
+    }
+    Ok(applied.json())
 }
 
 #[cfg(test)]

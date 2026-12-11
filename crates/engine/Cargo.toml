@@ -28,6 +28,7 @@ mailcraft-ber = { workspace = true }
 mailcraft-openpgp = { workspace = true }
 mailcraft-ical = { workspace = true }
 mailcraft-vcard = { workspace = true }
+mailcraft-dav = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

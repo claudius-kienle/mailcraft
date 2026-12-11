@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The documents a calendar server sent, kept as they came so that a later edit can keep what
-//! MailCraft doesn't model (#209, ADR 0026): in `<mailbox file>.dav` beside the mailbox, a folder
+//! The documents a calendar and contacts server sent (events' calendars, contacts' cards), kept as
+//! they came so that a later edit can keep what MailCraft doesn't model (#209, ADR 0026): in `<mailbox file>.dav` beside the mailbox, a folder
 //! for each account and a file for each resource, named by a hash of the resource's address (never
 //! by anything the server wrote as a name). Only read when an edit needs one.
 //!
 //! A document over [`MAX_RAW`] bytes is not kept (its event is read-only); an account keeps at most
 //! [`MAX_ACCOUNT_RAW`] bytes: beyond that the documents of the events that ended longest ago are
-//! let go of first (their events become read-only), and a document that still has no room is not
-//! kept. A file that no event names any more is swept. Without a mailbox file (the browser, a
-//! mailbox that lives in memory) nothing is kept and every event is read-only.
+//! let go of first (their events become read-only; a card is never past, and goes after them),
+//! and a document that still has no room is not kept. A file that no event or contact names any
+//! more is swept. Without a mailbox file (the browser, a mailbox that lives in memory) nothing is
+//! kept, every event is read-only and a change to a contact can't be written.
 //!
 //! **These files are a cache, not the record.** The events are in the mailbox file, which is
 //! saved durably; a document here is written without waiting for the disk (the folder is flushed

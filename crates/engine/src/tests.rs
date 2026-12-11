@@ -3650,6 +3650,21 @@ fn hostile_params_never_panic() {
     junk.push(json!({"id": ews, "calendarHomes": {"deep": [[[]]]}, "contactHomes": "x", "trusted": [1], "separatePassword": "yes"}));
     junk.push(json!({"id": jmap, "calendarHomes": ["https://outlook.office365.com/", "https://www.googleapis.com/"], "trusted": "zz".repeat(40)}));
     junk.push(json!({"account": ews, "result": {"collections": [{"href": "\u{0}", "syncToken": "x".repeat(100_000)}], "uploaded": [null, 5]}}));
+    // Contacts going up to an address book (#209): asked for as DAV cards, and answers whose cards
+    // are too large, not text, or far too many; and address books and cards that make no sense.
+    junk.push(json!({"account": ews, "dav": true}));
+    junk.push(json!({"account": jmap, "dav": "yes"}));
+    junk.push(json!({"result": {"account": ews, "email": "ews@example.org", "outcomes": [
+        {"op": {"kind": "create", "contact": 18446744073709551615u64, "folder": "\u{0}"}, "result": "done", "remote": "https://dav.example.org/../x", "changeKey": "x".repeat(100_000)},
+        {"op": {"kind": "change", "contact": 1, "remote": "https://dav.example.org/card/x/a.vcf"}, "result": "done"}, {},
+    ]}, "cards": ["x".repeat(2_200_000), 5, null, "BEGIN:VCARD"]}));
+    junk.push(json!({"result": {"account": ews, "email": "ews@example.org", "outcomes": []}, "cards": (0..10_000).map(|n| n.to_string()).collect::<Vec<_>>()}));
+    junk.push(json!({"result": {"account": ews, "email": "ews@example.org", "outcomes": []}, "cards": {"deep": [[[]]]}}));
+    junk.push(json!({"result": {
+        "account": ews, "email": "ews@example.org",
+        "listing": {"addressBooks": [{"href": "\u{0}"}, {"href": "https://dav.example.org/card/", "name": "x".repeat(100_000)}], "booksComplete": true},
+        "collections": [{"href": "https://dav.example.org/card/x/", "state": "read", "members": ["\u{0}"], "changes": [{"href": "\u{0}", "raw": "BEGIN:VCARD"}]}],
+    }}));
     // Several messages being written (#286): ids of messages being written that are none, of
     // another kind, the largest there is, and ones open beside others.
     junk.push(json!({"compose": null, "text": "x"}));
