@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What a calendar server sends is taken in without a panic and within the caps: arbitrary bytes as
-//! a resource's document, and as the whole download (`sync.applyDav`, #209).
+//! What a calendar and contacts server sends is taken in without a panic and within the caps:
+//! arbitrary bytes as a calendar's resource, as an address book's card, and as the whole download
+//! (`sync.applyDav`, #209); and as the answer to cards sent up (`sync.applyContactChanges`).
 #![no_main]
 use mailcraft_engine::Session;
-use mailcraft_model::{DavChange, DavDownload, DavListing, DavRead, DavReadState};
+use mailcraft_model::{DavAddressBook, DavChange, DavDownload, DavListing, DavRead, DavReadState};
 use serde_json::json;
 
 const COLLECTION: &str = "https://dav.example.org/cal/ada/work/";
+const BOOK: &str = "https://dav.example.org/card/ada/people/";
 
 fn session() -> Option<(Session, u64, String)> {
     let mut s = Session::empty();
@@ -15,7 +17,8 @@ fn session() -> Option<(Session, u64, String)> {
     // (A mailbox in a file, so that the documents kept beside it are worked too.)
     s.path = Some(std::env::temp_dir().join(format!("mc-fuzz-dav-apply-{}", std::process::id())).join("mailbox.mailcraft"));
     let id = s.run("account.add", &json!({"email": "ada@example.org", "incoming": {"host": "imap.example.org"}})).ok()?["id"].as_u64()?;
-    s.run("account.davSet", &json!({"id": id, "calendarHomes": ["https://dav.example.org/cal/ada/"]})).ok()?;
+    s.run("account.davSet", &json!({"id": id, "calendarHomes": ["https://dav.example.org/cal/ada/"], "contactHomes": ["https://dav.example.org/card/ada/"]}))
+        .ok()?;
     // (The settings a read is made under: a download without them is refused before anything.)
     let server = s.run("sync.davRequest", &json!({})).ok()?["ask"]["server"].as_str()?.to_string();
     Some((s, id, server))
@@ -34,6 +37,8 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             calendars: vec![mailcraft_model::DavCalendar { href: COLLECTION.into(), name: text.chars().take(100).collect(), ..Default::default() }],
             complete: true,
             capped: false,
+            address_books: vec![DavAddressBook { href: BOOK.into(), name: text.chars().take(100).collect(), read_only: data.len() % 2 == 0 }],
+            books_complete: true,
         }),
         collections: vec![DavRead {
             href: COLLECTION.into(),
@@ -46,10 +51,25 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 DavChange { href: text.clone(), etag: "\"x\"".into(), raw: Some(text.clone()), gone: false },
             ],
             ..Default::default()
+        }, DavRead {
+            href: BOOK.into(),
+            state: DavReadState::Read,
+            members: data.first().is_some_and(|b| b & 2 == 2).then(|| vec![format!("{BOOK}{name}.vcf")]),
+            complete: true,
+            sync_token: text.chars().take(2_000).collect(),
+            changes: vec![
+                DavChange { href: format!("{BOOK}{name}.vcf"), etag: text.chars().take(50).collect(), raw: Some(text.clone()), gone: false },
+                DavChange { href: text.clone(), etag: "\"x\"".into(), raw: Some(text.clone()), gone: false },
+            ],
+            ..Default::default()
         }],
         ..Default::default()
     };
     let _ = s.run("sync.applyDav", &json!({"result": download}));
+    // The bytes as cards a server took, beside answers to the changes waiting (there may be none).
+    let up = s.run("sync.contactChanges", &json!({"account": id, "dav": true})).unwrap_or_default();
+    let outcomes: Vec<serde_json::Value> = up["ops"].as_array().into_iter().flatten().map(|op| json!({"op": op, "result": "done", "remote": text.clone(), "changeKey": text.clone()})).collect();
+    let _ = s.run("sync.applyContactChanges", &json!({"result": {"account": id, "email": "ada@example.org", "outcomes": outcomes}, "cards": [text.clone(), text.clone()]}));
     // And the bytes as the whole parameter.
     if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(data) {
         let _ = s.run("sync.applyDav", &json!({"result": value.clone()}));

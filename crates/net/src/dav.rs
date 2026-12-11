@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: MailCraft contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The host's half of reading an account's calendars from a CalDAV server (#209, spec C5 and C9):
-//! `PROPFIND`, `REPORT` and `GET` over the crate's TLS (`https`), the requests and answers
-//! of `mailcraft-dav`, and the decisions of `sync.davRequest` (what to ask) carried out; what came
-//! back is a [`DavDownload`], which the engine takes in (`sync.applyDav`).
+//! The host's half of reading an account's calendars and address books from a CalDAV and CardDAV
+//! server (#209, spec C5 and C9): `PROPFIND`, `REPORT` and `GET` over the crate's TLS (`https`),
+//! the requests and answers of `mailcraft-dav`, and the decisions of `sync.davRequest` (what to
+//! ask) carried out; what came back is a [`DavDownload`], which the engine takes in
+//! (`sync.applyDav`). An address book is read as a calendar is, its cards by
+//! `addressbook-multiget` (RFC 6352 §8.7) where a calendar's events go by `calendar-multiget`.
 //!
 //! The rules, each held where a request is made ([`Run::call`]):
 //!
@@ -56,10 +58,11 @@ use mailcraft_dav::href::{Origin, TrustedOrigin};
 use mailcraft_dav::http::{HttpExchange, HttpRequest, HttpResponse, Secret, TransportError};
 use mailcraft_dav::request::{Endpoint, Kind, MAX_MULTIGET, MAX_PAGE, RequestError};
 use mailcraft_dav::status::{self, Verdict};
+use mailcraft_model::contact_sync::{ContactChangeKind, ContactOp, ContactOutcome, ContactResult, ContactsUploaded, MAX_CONTACT_OPS};
 use mailcraft_model::dav_down::{MAX_CHANGES, MAX_READ, MAX_RESOURCES};
 use mailcraft_model::{
-    DavAsk, DavAskCollection, DavCalendar, DavChange, DavCreated, DavDeleted, DavDownload, DavGone, DavListing, DavProblem, DavPut, DavPutOver,
-    DavRead, DavReadState, DavServer, DavUpdated, Rgb,
+    DavAddressBook, DavAsk, DavAskCollection, DavCalendar, DavCards, DavCardsSent, DavChange, DavCreated, DavDeleted, DavDownload, DavGone,
+    DavListing, DavProblem, DavPut, DavPutOver, DavRead, DavReadState, DavServer, DavUpdated, Rgb,
 };
 
 use crate::NetError;
@@ -194,14 +197,26 @@ struct Site {
     stopped: Option<DavProblem>,
 }
 
-/// What a listing says of one calendar besides what the engine keeps.
+/// What a listing says of one calendar or address book besides what the engine keeps.
 struct Found {
-    calendar: DavCalendar,
+    /// Its address, name and the owner's rights (for an address book, no colour or components).
+    collection: DavCalendar,
     ctag: Option<String>,
     token: Option<String>,
     /// Whether the server offers `sync-collection` for it, when it said what it offers (a
     /// listing without `supported-report-set` leaves it to be tried).
     sync: Option<bool>,
+    /// An address book, listed under a contacts home.
+    contacts: bool,
+}
+
+/// The homes a run lists, by kind, and whether one of a kind was left out (then what is listed of
+/// that kind is not all there is).
+struct Homes<'a> {
+    calendars: Vec<&'a String>,
+    books: Vec<&'a String>,
+    calendars_left_out: bool,
+    books_left_out: bool,
 }
 
 /// How a pass over a collection's changes from its token ended.
@@ -263,44 +278,16 @@ struct Run<'a> {
 pub fn run(ask: &DavAsk, passwords: Passwords<'_>, x: &dyn HttpExchange, now: i64, limits: &Limits) -> DavDownload {
     let mut out =
         DavDownload { account: ask.account, email: ask.email.clone(), server: ask.server.clone(), generation: ask.generation, ..Default::default() };
-    let mut run = Run {
-        x,
-        user: ask.username.clone(),
-        passwords,
-        limits: limits.clone(),
-        started: Instant::now(),
-        now,
-        sites: Vec::new(),
-        requests: 0,
-        raw: 0,
-        signed_in: Vec::new(),
-        skipped: 0,
-        wait: 0,
-        redirected: false,
-        errors: false,
-        write_stop: None,
-    };
+    let mut run = Run::new(ask, passwords, x, now, limits);
     // A site for each origin a home of the settings is on, and for none else.
-    let mut homes: Vec<&String> = Vec::new();
-    // Whether a home was left out: what is listed is then not all there is.
-    let mut left_out = ask.homes.len() > DavServer::MAX_HOMES;
-    for home in ask.homes.iter().take(DavServer::MAX_HOMES) {
-        if DavServer::check_home(home).is_err() {
-            run.skipped = run.skipped.saturating_add(1);
-            left_out = true;
-            continue;
-        }
-        if run.add_site(home) {
-            homes.push(home);
-        } else {
-            left_out = true;
-        }
-    }
-    if homes.is_empty() {
+    let (calendars, calendars_left_out) = run.homes_of(&ask.homes);
+    let (books, books_left_out) = run.homes_of(&ask.contact_homes);
+    if calendars.is_empty() && books.is_empty() {
         out.problem = DavProblem::NotCalendarServer;
         return out;
     }
-    let ended = run.work(ask, &homes, left_out, &mut out);
+    let homes = Homes { calendars, books, calendars_left_out, books_left_out };
+    let ended = run.work(ask, &homes, &mut out);
     if let Err(Fail::Stop(problem)) = ended {
         out.problem = problem;
     } else if run.errors {
@@ -313,7 +300,223 @@ pub fn run(ask: &DavAsk, passwords: Passwords<'_>, x: &dyn HttpExchange, now: i6
     out
 }
 
-impl Run<'_> {
+/// Put up what `cards` says to the real server: the changes made here to the account's CardDAV
+/// address books, which a host sends before it reads (`sync.contactChanges` with `"dav"`, then
+/// `sync.applyContactChanges` with the cards). Besides the answers, the certificate that was
+/// refused, when that is what stopped it.
+pub fn send_cards(ask: &DavAsk, cards: &DavCards, passwords: Passwords<'_>) -> (DavCardsSent, Option<CertificateProblem>) {
+    let wire = Wire::new(&ask.trusted);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let sent = push_cards(ask, cards, passwords, &wire, now, &Limits::default());
+    log::info!("contacts server: {} of {} changes answered", sent.uploaded.outcomes.len(), cards.upload.ops.len());
+    (sent, wire.certificate())
+}
+
+/// Put up `cards` through `x`, one op at a time, each by a request that can only do what it says
+/// (RFC 6352 §6.3.2, RFC 9110 §13.1):
+///
+/// - **a new contact** by `PUT` of its card in its address book, under the name the engine gave it
+///   (MailCraft's own for that contact, the same at every try), with `If-None-Match: *`, so that
+///   nothing there is ever overwritten. A card already under that name is the one an earlier try
+///   made, whose answer was lost: it is taken as made there.
+/// - **a change** by `PUT` of the card with `If-Match` and the ETag the change was made on: what
+///   the server changed since is never written over (412, and the server's copy stands);
+/// - **a deletion** by `DELETE` with `If-Match` alike.
+///
+/// Nothing is sent without an ETag to match, nor for a change that came without its card, nor to
+/// an address book the request doesn't name as one of the account's (`ask.collections`); a write
+/// is never sent on to where a redirect points, and never tried twice in one run. The password
+/// goes as for a read: only in answer to the origin's own challenge. A run that stops says so of
+/// the op it was on only when that op may have gone (no answer) or the server said to wait (as a
+/// 429: it took nothing); one stopped before anything went (a certificate, a sign-in this can't
+/// do, the run's limits) leaves it, and the rest, to wait as they were.
+pub fn push_cards(ask: &DavAsk, cards: &DavCards, passwords: Passwords<'_>, x: &dyn HttpExchange, now: i64, limits: &Limits) -> DavCardsSent {
+    let mut out = DavCardsSent {
+        uploaded: ContactsUploaded { account: cards.upload.account, email: cards.upload.email.clone(), ..Default::default() },
+        cards: Vec::new(),
+    };
+    let mut run = Run::new(ask, passwords, x, now, limits);
+    // A site for each origin a contacts home is on, and for none else.
+    if run.homes_of(&ask.contact_homes).0.is_empty() {
+        return out;
+    }
+    // (The address books the request knows as the account's: nothing goes to any other.)
+    let books: HashSet<&str> = ask.collections.iter().filter(|c| c.contacts).map(|c| c.href.as_str()).collect();
+    for (at, op) in cards.upload.ops.iter().enumerate().take(MAX_CONTACT_OPS) {
+        let card = cards.cards.get(at).map_or("", String::as_str);
+        let name = cards.names.get(at).map_or("", String::as_str);
+        let outcome = if books.contains(op.folder.as_str()) {
+            run.put_card(op, card, name)
+        } else {
+            Ok(ContactOutcome {
+                op: op.clone(),
+                result: ContactResult::Refused,
+                error: "the address book isn't one of this account's".into(),
+                ..Default::default()
+            })
+        };
+        match outcome {
+            Ok(outcome) => {
+                out.cards.push(if outcome.result == ContactResult::Done { card.to_string() } else { String::new() });
+                out.uploaded.outcomes.push(outcome);
+            }
+            Err(problem) => {
+                let said = |status: u16, error: &str, retry_after: Option<u32>| ContactOutcome {
+                    op: op.clone(),
+                    result: ContactResult::Failed,
+                    status,
+                    error: error.into(),
+                    retry_after,
+                    ..Default::default()
+                };
+                match problem {
+                    DavProblem::WrongPassword => out.uploaded.token_refused = true,
+                    // (The server said to wait: it took nothing, as a 429 says.)
+                    DavProblem::Busy => {
+                        let wait = u32::try_from(run.wait).unwrap_or(u32::MAX);
+                        out.uploaded.outcomes.push(said(429, "the contacts server is busy", Some(wait)));
+                        out.cards.push(String::new());
+                    }
+                    // (No answer once it may have gone: it may have been taken.)
+                    DavProblem::Unreachable => {
+                        out.uploaded.outcomes.push(said(0, "no answer from the contacts server", None));
+                        out.cards.push(String::new());
+                    }
+                    // (Stopped before it went: nothing was sent, and it waits as it was.)
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `name` can be a new card's resource name as it is: one plain segment.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The entity-tag an answer gave the new version, when it is a strong one (a weak one can't be
+/// matched by a later `If-Match`, RFC 9110 §13.1.1); empty when none.
+fn strong_etag(response: &HttpResponse) -> String {
+    response.header("etag").map(str::trim).filter(|e| e.starts_with('"') && e.len() >= 2).unwrap_or_default().to_string()
+}
+
+impl<'a> Run<'a> {
+    /// The fields of a run, for `ask`.
+    fn new(ask: &DavAsk, passwords: Passwords<'a>, x: &'a dyn HttpExchange, now: i64, limits: &Limits) -> Run<'a> {
+        Run {
+            x,
+            user: ask.username.clone(),
+            passwords,
+            limits: limits.clone(),
+            started: Instant::now(),
+            now,
+            sites: Vec::new(),
+            requests: 0,
+            raw: 0,
+            signed_in: Vec::new(),
+            skipped: 0,
+            wait: 0,
+            redirected: false,
+            errors: false,
+            write_stop: None,
+        }
+    }
+
+    // ---- one card up ------------------------------------------------------------------------
+
+    /// One op of [`push_cards`]: what the server made of it, or why the run stops.
+    fn put_card(&mut self, op: &ContactOp, card: &str, name: &str) -> Result<ContactOutcome, DavProblem> {
+        let refused = |error: &str| ContactOutcome { op: op.clone(), result: ContactResult::Refused, error: error.into(), ..Default::default() };
+        // (Only on an origin of the account's contacts homes, never a Microsoft or Google host.)
+        let Some(site) = self.site_of(&op.folder).filter(|_| DavServer::check_home(&op.folder).is_ok()) else {
+            return Ok(refused("the address book isn't on this account's contacts server"));
+        };
+        let etag = op.values.change_key.trim().to_string();
+        let (folder, remote, body) = (op.folder.clone(), op.remote.clone(), card.to_string());
+        let (url, build): (String, Box<dyn Fn(&Endpoint, &str) -> Result<HttpRequest, RequestError>>) = match op.kind {
+            ContactChangeKind::Create => {
+                let made = plain_name(name) && !card.is_empty();
+                let url = match self.sites.get(site).filter(|_| made).map(|held| held.anon.put_create(Kind::AddressBook, &folder, name, &body)) {
+                    Some(Ok((url, _))) => url,
+                    _ => return Ok(refused("the new contact's card couldn't be made")),
+                };
+                let name = name.to_string();
+                (url, Box::new(move |ep: &Endpoint, _: &str| ep.put_create(Kind::AddressBook, &folder, &name, &body).map(|(_, request)| request)))
+            }
+            ContactChangeKind::Change if card.is_empty() => {
+                return Ok(refused("its card on the server can't be changed from here without losing what it holds"));
+            }
+            ContactChangeKind::Change | ContactChangeKind::Delete if etag.is_empty() => {
+                return Ok(refused("the server gave no version of it to change"));
+            }
+            ContactChangeKind::Change => {
+                let tag = etag.clone();
+                (remote.clone(), Box::new(move |ep: &Endpoint, _: &str| ep.put_change(Kind::AddressBook, &folder, &remote, &tag, &body)))
+            }
+            ContactChangeKind::Delete => {
+                let tag = etag.clone();
+                (remote.clone(), Box::new(move |ep: &Endpoint, _: &str| ep.delete(&folder, &remote, &tag)))
+            }
+        };
+        let response = match self.call(site, &url, &*build) {
+            Ok(response) => response,
+            // (A request that couldn't be made, or an address off the address book: nothing went.)
+            Err(Fail::Skip) => return Ok(refused("it couldn't be sent to the address book")),
+            // (An answer too large to read: it may have been taken. Tried again later, where a
+            // new contact's card already there is taken as made.)
+            Err(Fail::TooLarge) => {
+                return Ok(ContactOutcome { op: op.clone(), error: "the contacts server's answer couldn't be read".into(), ..Default::default() });
+            }
+            Err(Fail::Stop(problem)) => return Err(problem),
+        };
+        let status = response.status();
+        let creating = op.kind == ContactChangeKind::Create;
+        let (result, error) = match status {
+            // A write is never sent on: a redirect is the server's refusal of it.
+            300..=399 => (ContactResult::Refused, "the server sent it elsewhere, and a change is never sent on"),
+            // The name is MailCraft's own for this contact: a card there is the one an earlier try
+            // made, whose answer was lost.
+            412 if creating => (ContactResult::Done, ""),
+            412 => (ContactResult::Refused, "it was changed on the server since: the server's copy is kept"),
+            // (There is no permission to ask a contacts server for, as there is of Microsoft's.)
+            403 => (ContactResult::Refused, "the server doesn't let this account change it"),
+            // (A card the server won't take, RFC 6352 §6.3.2.1, won't be taken at another try.)
+            409 | 415 => (ContactResult::Refused, "the server refused the card"),
+            _ => match ContactResult::of_status(op.kind, status) {
+                Some(ContactResult::Done) => (ContactResult::Done, ""),
+                Some(ContactResult::Gone) => (ContactResult::Gone, ""),
+                Some(ContactResult::Refused | ContactResult::Denied) => (ContactResult::Refused, "the server refused the card"),
+                Some(ContactResult::Failed) | None => (ContactResult::Failed, "the contacts server failed"),
+            },
+        };
+        let remote = if result == ContactResult::Done && creating { url } else { String::new() };
+        let change_key = if result == ContactResult::Done && status != 412 { strong_etag(&response) } else { String::new() };
+        Ok(ContactOutcome { op: op.clone(), result, remote, change_key, status, error: error.into(), retry_after: None })
+    }
+
+    /// The homes of one kind that may be asked, each with a site for its origin, and whether one
+    /// was left out (what is listed of that kind is then not all there is).
+    fn homes_of<'h>(&mut self, homes: &'h [String]) -> (Vec<&'h String>, bool) {
+        let mut taken: Vec<&String> = Vec::new();
+        let mut left_out = homes.len() > DavServer::MAX_HOMES;
+        for home in homes.iter().take(DavServer::MAX_HOMES) {
+            if DavServer::check_home(home).is_err() {
+                self.skipped = self.skipped.saturating_add(1);
+                left_out = true;
+                continue;
+            }
+            if self.add_site(home) {
+                taken.push(home);
+            } else {
+                left_out = true;
+            }
+        }
+        (taken, left_out)
+    }
+
     fn add_site(&mut self, url: &str) -> bool {
         let Some(key) = mailcraft_model::origin_of(url) else { return false };
         if self.sites.iter().any(|site| site.key == key) {
@@ -464,22 +667,26 @@ impl Run<'_> {
         }
     }
 
-    fn work(&mut self, ask: &DavAsk, homes: &[&String], left_out: bool, out: &mut DavDownload) -> Result<(), Fail> {
+    fn work(&mut self, ask: &DavAsk, homes: &Homes<'_>, out: &mut DavDownload) -> Result<(), Fail> {
         // (A change that can't be sent stops nothing else: what the other origins have is read.)
         self.put_creates(ask, out);
         self.deletes(ask, out);
         self.updates(ask, out);
-        // The calendars of the homes, when they are to be listed.
+        // The calendars and address books of the homes, when they are to be listed.
         let mut found: Vec<Found> = Vec::new();
         let mut stopped = None;
         if ask.list_homes {
-            let mut listing = DavListing { complete: !left_out, ..Default::default() };
-            for home in homes {
-                match self.list_home(home) {
+            let mut listing = DavListing::default();
+            // (Whether every home of each kind was listed to its end.)
+            let (mut calendars_whole, mut books_whole) = (!homes.calendars_left_out, !homes.books_left_out);
+            let each = homes.calendars.iter().map(|h| (*h, false)).chain(homes.books.iter().map(|h| (*h, true)));
+            for (home, contacts) in each {
+                let whole = if contacts { &mut books_whole } else { &mut calendars_whole };
+                match self.list_home(home, contacts) {
                     Ok(listed) => {
-                        listing.complete &= listed.whole;
+                        *whole &= listed.whole;
                         for item in listed.found {
-                            if found.iter().all(|have| have.calendar.href != item.calendar.href) {
+                            if found.iter().all(|have| have.collection.href != item.collection.href) {
                                 if found.len() >= DavServer::MAX_COLLECTIONS {
                                     listing.capped = true;
                                 } else {
@@ -489,18 +696,24 @@ impl Run<'_> {
                         }
                     }
                     Err(Fail::Stop(problem)) => {
-                        listing.complete = false;
+                        (calendars_whole, books_whole) = (false, false);
                         stopped = Some(problem);
                         break;
                     }
                     Err(_) => {
-                        listing.complete = false;
+                        *whole = false;
                         self.errors = true;
                     }
                 }
             }
-            listing.complete &= !listing.capped;
-            listing.calendars = found.iter().map(|f| f.calendar.clone()).collect();
+            listing.complete = calendars_whole && !listing.capped;
+            listing.books_complete = books_whole && !listing.capped;
+            listing.calendars = found.iter().filter(|f| !f.contacts).map(|f| f.collection.clone()).collect();
+            listing.address_books = found
+                .iter()
+                .filter(|f| f.contacts)
+                .map(|f| DavAddressBook { href: f.collection.href.clone(), name: f.collection.name.clone(), read_only: f.collection.read_only })
+                .collect();
             out.listing = Some(listing);
         }
         if let Some(problem) = stopped {
@@ -513,12 +726,14 @@ impl Run<'_> {
                 .iter()
                 // (A calendar the engine has no room for is not read: it would be read whole at
                 // every run, and none of it kept.)
-                .filter(|f| !ask.no_room || known.contains_key(f.calendar.href.as_str()))
+                .filter(|f| f.contacts || !ask.no_room || known.contains_key(f.collection.href.as_str()))
                 .map(|f| {
-                    let ask = known
-                        .get(f.calendar.href.as_str())
+                    let mut ask = known
+                        .get(f.collection.href.as_str())
                         .map(|c| (*c).clone())
-                        .unwrap_or_else(|| DavAskCollection { href: f.calendar.href.clone(), ..Default::default() });
+                        .unwrap_or_else(|| DavAskCollection { href: f.collection.href.clone(), ..Default::default() });
+                    // (What it is, the listing says: the home it is under.)
+                    ask.contacts = f.contacts;
                     (ask, Some(f))
                 })
                 .collect()
@@ -614,6 +829,8 @@ impl Run<'_> {
                     }
                     self.answer_challenge(site)?;
                 }
+                // A write is never sent on anywhere: the answer is the server's word on it.
+                Verdict::Redirect(_) if !request.is_repeatable() => return Ok(response),
                 Verdict::Redirect(_) => {
                     redirects += 1;
                     let Some(held) = self.sites.get(site) else { return Err(Fail::Skip) };
@@ -672,10 +889,11 @@ impl Run<'_> {
 
     // ---- listing --------------------------------------------------------------------------
 
-    /// A home's calendars. `whole` only when every child of the home was understood: one whose
-    /// properties failed, whose address was left out or that was past a cap may be a calendar, and
-    /// a calendar that is not listed is taken for one that is gone.
-    fn list_home(&mut self, home: &str) -> Result<Listed, Fail> {
+    /// A home's calendars, or with `contacts` a contacts home's address books. `whole` only when
+    /// every child of the home was understood: one whose properties failed, whose address was left
+    /// out or that was past a cap may be a calendar or an address book, and one that is not listed
+    /// is taken for one that is gone.
+    fn list_home(&mut self, home: &str, contacts: bool) -> Result<Listed, Fail> {
         let Some(site) = self.site_of(home) else { return Err(Fail::Skip) };
         let response = self.call(site, home, &|ep, url| ep.propfind_collections(url))?;
         // (Answered at another address: what it lists is no proof of what this home holds.)
@@ -693,7 +911,8 @@ impl Run<'_> {
         }
         let listed = Collections::from_listing(ms);
         whole &= !listed.capped && listed.skipped == 0;
-        Ok(Listed { found: listed.calendars.iter().map(found_of).collect(), whole })
+        let of_kind = if contacts { &listed.address_books } else { &listed.calendars };
+        Ok(Listed { found: of_kind.iter().map(|e| found_of(e, contacts)).collect(), whole })
     }
 
     // ---- one collection -------------------------------------------------------------------
@@ -820,7 +1039,7 @@ impl Run<'_> {
         }
         let wanted: Vec<(String, String)> = members.into_iter().filter(|(href, etag)| changed(known, href, etag)).collect();
         let mut gets = 0usize;
-        let fetched = self.fetch(site, &coll.href, &wanted, &mut gets, out)?;
+        let fetched = self.fetch(site, coll, &wanted, &mut gets, out)?;
         out.complete = all && matches!(fetched, Fetched::All);
         if out.complete {
             out.sync_token = token.unwrap_or_default();
@@ -887,7 +1106,7 @@ impl Run<'_> {
                 return Ok(stuck(pages));
             }
             out.changes.extend(gone.into_iter().map(|href| DavChange { href, gone: true, ..Default::default() }));
-            if let Fetched::Partly = self.fetch(site, &coll.href, &wanted, &mut gets, out)? {
+            if let Fetched::Partly = self.fetch(site, coll, &wanted, &mut gets, out)? {
                 return Ok(Delta::Short);
             }
             // The page is in, whole.
@@ -907,9 +1126,19 @@ impl Run<'_> {
         }
     }
 
-    /// The documents of `wanted` (address, ETag), into `out.changes`: by multiget in batches, and
-    /// one by one what a multiget left out, sent too large to hold, or couldn't bring at all.
-    fn fetch(&mut self, site: usize, collection: &str, wanted: &[(String, String)], gets: &mut usize, out: &mut DavRead) -> Result<Fetched, Fail> {
+    /// The documents of `wanted` (address, ETag), into `out.changes`: by multiget in batches
+    /// (`calendar-multiget`, or `addressbook-multiget` for an address book), and one by one what a
+    /// multiget left out, sent too large to hold, or couldn't bring at all.
+    fn fetch(
+        &mut self,
+        site: usize,
+        coll: &DavAskCollection,
+        wanted: &[(String, String)],
+        gets: &mut usize,
+        out: &mut DavRead,
+    ) -> Result<Fetched, Fail> {
+        let collection = coll.href.as_str();
+        let kind = if coll.contacts { Kind::AddressBook } else { Kind::Calendar };
         let etags: HashMap<&str, &str> = wanted.iter().map(|(h, e)| (h.as_str(), e.as_str())).collect();
         let mut single: Vec<String> = Vec::new();
         for batch in wanted.chunks(MAX_MULTIGET) {
@@ -917,7 +1146,7 @@ impl Run<'_> {
                 return Ok(Fetched::Partly);
             }
             let hrefs: Vec<&str> = batch.iter().map(|(h, _)| h.as_str()).collect();
-            let ms = match self.call(site, collection, &|ep, url| ep.multiget(Kind::Calendar, url, &hrefs)) {
+            let ms = match self.call(site, collection, &|ep, url| ep.multiget(kind, url, &hrefs)) {
                 Ok(response) if !self.redirected => self.multistatus(site, &response, collection).ok(),
                 Ok(_) | Err(Fail::Skip | Fail::TooLarge) => None,
                 Err(stop) => return Err(stop),
@@ -1051,22 +1280,29 @@ struct Listed {
     whole: bool,
 }
 
-fn found_of(entry: &Entry) -> Found {
+fn found_of(entry: &Entry, contacts: bool) -> Found {
     Found {
-        calendar: DavCalendar {
+        collection: DavCalendar {
             href: entry.href.clone(),
             name: entry.display_name.clone().unwrap_or_default(),
-            color: entry.color.map(|[r, g, b]| Rgb(r, g, b)),
+            color: if contacts { None } else { entry.color.map(|[r, g, b]| Rgb(r, g, b)) },
             // (A server that says nothing of the owner's rights is taken as read-only.)
             read_only: entry.read_only.unwrap_or(true),
-            components: entry.components.clone().unwrap_or_default(),
+            components: if contacts { Vec::new() } else { entry.components.clone().unwrap_or_default() },
         },
         ctag: entry.ctag.clone(),
         token: entry.sync_token.clone(),
         sync: (!entry.reports.is_empty()).then(|| entry.supports_sync()),
+        contacts,
     }
 }
 
+#[cfg(test)]
+#[path = "dav_contacts_tests.rs"]
+mod contacts_tests;
+#[cfg(test)]
+#[path = "dav_contacts_up_tests.rs"]
+mod contacts_up_tests;
 #[cfg(test)]
 #[path = "dav_tests.rs"]
 mod tests;

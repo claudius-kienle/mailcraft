@@ -1559,17 +1559,26 @@ fn services(
                 outcome: mailcraft_net::subscription::look(&job.address, &job.etag, &job.last_modified),
             })
         })),
-        // An account's calendars from its CalDAV server (#209, behind `MAILCRAFT_DAV=1`): the host
-        // sends a password only in answer to that origin's own challenge, over TLS, to the one
-        // certificate the owner trusted when there is one. Nothing here is logged but counts.
+        // An account's calendars and contacts from its CalDAV and CardDAV server (#209, behind
+        // `MAILCRAFT_DAV=1`): what waits to go up to its address books first, then the read. The
+        // host sends a password only in answer to that origin's own challenge, over TLS, to the
+        // one certificate the owner trusted when there is one. Nothing here is logged but counts.
         dav: Some(Box::new(move |job: mailcraft_ui_egui::DavJob| {
             background(&dav_ctx, "calendar server", move || {
                 let passwords = job.passwords;
-                let (download, certificate) = mailcraft_net::dav::look(&job.ask, &|origin: &str| passwords.get(origin).cloned());
+                let lookup = |origin: &str| passwords.get(origin).cloned();
+                let sent = job.cards.as_ref().map(|cards| {
+                    let (sent, certificate) = mailcraft_net::dav::send_cards(&job.ask, cards, &lookup);
+                    if certificate.is_some() {
+                        log::warn!("a contacts server's certificate isn't one the system or the owner trusts");
+                    }
+                    sent
+                });
+                let (download, certificate) = mailcraft_net::dav::look(&job.ask, &lookup);
                 if certificate.is_some() {
                     log::warn!("a calendar server's certificate isn't one the system or the owner trusts");
                 }
-                mailcraft_ui_egui::DavDone { download }
+                mailcraft_ui_egui::DavDone { download, sent }
             })
         })),
         // Find in File › Info › Calendars and Contacts: the search, on the owner's click, asking

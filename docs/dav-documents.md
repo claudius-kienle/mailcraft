@@ -2,15 +2,27 @@
 
 > **Last reviewed:** 2026-10-24 · **Last updated:** 2026-11-15 · **Change:** minor
 
-**Status:** foundation only.
+**Status:** calendars read down (#209 D5); address books read down and changed (#209, contacts),
+behind `MAILCRAFT_DAV=1`.
 
 `mailcraft_model::dav` describes a discovered calendar or address book and a resource snapshot.
 Snapshots retain the original document, the parsed contacts or events and the opaque ETag.
-Unknown collection permissions default to read-only. These types are not yet added to the
-mailbox file, account settings, or a sync command, and contain no passwords or tokens.
+Unknown collection permissions default to read-only. Passwords and tokens are never part of them.
 
-`mailcraft_dav` currently contains pure document helpers only. Nothing calls a server,
-opens a socket, reads a file or schedules a job. There is no discovery or upload implementation.
+`mailcraft_dav` holds pure document helpers and the protocol layer (requests, typed answers,
+discovery): nothing in it opens a socket, reads a file or schedules a job. The host's runner
+(`mailcraft_net::dav`) carries out what the engine asks (`sync.davRequest`, `sync.applyDav`).
+
+## Contacts
+
+An address book is read as a calendar is, and each resource's one card is kept as it came beside
+the mailbox ([`crates/engine/src/dav_raw.rs`](../crates/engine/src/dav_raw.rs)). A change made in
+MailCraft to a contact of an address book the server lets the owner change goes up written into
+that card with `document::patch` below, so that what MailCraft doesn't show stays as it was; when
+the card isn't kept, the address book is read again first, and when it can't be patched (another
+vCard version than the writer's 3.0, a second card, a changed UID) the change is refused and the
+server's copy put back. Every write is conditional (`If-Match`, or `If-None-Match: *` for a new
+card under a name MailCraft keeps the same at every try) and is never sent on by a redirect.
 
 ## Editing a document
 
