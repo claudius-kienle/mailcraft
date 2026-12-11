@@ -953,6 +953,9 @@ const WRITTEN_PARAMS: &[&str] = &[
     "lastModified",
     "contactHomes",
     "calendarHomes",
+    // `sync.applyContactChanges`'s cards a CardDAV server took (#209): whole documents, never a
+    // name copied from an answer, and a host's command that no agent is given.
+    "cards",
     // What an answer says back, written in the same doc as the params.
     "messages",
     "reasons",

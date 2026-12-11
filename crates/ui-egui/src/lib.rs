@@ -115,6 +115,8 @@ pub mod dates;
 pub mod dav_find;
 mod dav_job;
 #[cfg(test)]
+mod dav_job_cards_tests;
+#[cfg(test)]
 mod dav_job_tests;
 mod dav_password_ask;
 #[cfg(test)]

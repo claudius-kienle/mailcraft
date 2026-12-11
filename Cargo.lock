@@ -3657,6 +3657,7 @@ dependencies = [
  "log",
  "mailcraft-ber",
  "mailcraft-charset",
+ "mailcraft-dav",
  "mailcraft-engine",
  "mailcraft-html",
  "mailcraft-i18n",

@@ -1,0 +1,1 @@
+| 2026-11-30 | #209 contacts: status brought up to date (calendars down, address books down and changed); how a contact change is written into the server's own card, read again when it isn't kept, refused when it can't be patched |

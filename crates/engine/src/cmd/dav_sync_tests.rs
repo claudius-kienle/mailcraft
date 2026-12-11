@@ -43,6 +43,7 @@ fn listing() -> DavListing {
         calendars: vec![mailcraft_model::DavCalendar { href: COLLECTION.into(), name: "Work".into(), read_only: false, ..Default::default() }],
         complete: true,
         capped: false,
+        ..Default::default()
     }
 }
 
@@ -669,7 +670,7 @@ fn i1_a_listing_longer_than_is_taken_in_removes_no_calendar() {
     apply(&mut s, id, Some(first), vec![]);
     assert!(s.mailbox.calendars.iter().any(|c| c.origin.account == id));
     // The server lists more than are taken in, the held one last, and says it is complete.
-    let mut long = DavListing { complete: true, capped: false, calendars: Vec::new() };
+    let mut long = DavListing { complete: true, capped: false, calendars: Vec::new(), ..Default::default() };
     for n in 0..mailcraft_model::DavServer::MAX_COLLECTIONS {
         long.calendars.push(mailcraft_model::DavCalendar { href: format!("https://dav.example.org/cal/ada/c{n:03}/"), ..Default::default() });
     }
