@@ -1149,7 +1149,7 @@ fn a_deletion_the_server_kept_is_given_up_and_the_calendar_is_read_whole_again()
 }
 
 #[test]
-fn one_day_of_a_series_or_a_meeting_on_the_server_is_not_deleted_from_here() {
+fn one_day_of_a_series_without_its_document_kept_is_not_deleted_from_here() {
     let (mut s, id, _) = theirs();
     let series = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20261123T100000Z\r\nDTEND:20261123T110000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\nSUMMARY:Serie\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     apply(&mut s, id, None, vec![read(vec![change("s.ics", "\"8\"", series)], false, true, "t3")]);
@@ -1159,8 +1159,10 @@ fn one_day_of_a_series_or_a_meeting_on_the_server_is_not_deleted_from_here() {
     // Nor the selected day, without naming it.
     (s.sel.event, s.sel.event_day) = (Some(serie), mailcraft_model::time::Date::parse_iso("2026-11-24"));
     assert!(s.run("calendar.delete", &json!({"id": serie, "scope": "occurrence"})).is_err());
+    // Nor among others.
+    assert!(s.run("calendar.delete", &json!({"items": [{"id": serie, "day": "2026-11-24"}]})).is_err());
     assert!(s.mailbox.event_changes.is_empty() && s.mailbox.event(serie).unwrap().exceptions.is_empty());
-    // Nor is the series changed from here yet.
+    // Nor is the series changed: there is no document to write it into (no mailbox file).
     assert!(s.run("calendar.edit", &json!({"id": serie, "title": "Anders"})).is_err());
 }
 
@@ -1869,7 +1871,7 @@ fn categories_of_a_servers_appointment_go_up_and_its_calendar_says_it_may_be_edi
 }
 
 /// A category renamed or removed while a calendar server's series and meeting carry it: the
-/// change is made here and the appointment's goes up; the series and the meeting keep the old
+/// change is made here; the appointment's and the whole series' go up, the meeting keeps the old
 /// name on the server, as on a calendar this account may only read. Switched off, nothing goes up.
 #[test]
 fn a_category_on_a_servers_series_or_meeting_is_renamed_and_removed_here_only() {
@@ -1886,16 +1888,20 @@ fn a_category_on_a_servers_series_or_meeting_is_renamed_and_removed_here_only() 
     s.run("category.rename", &json!({"from": "Rot", "to": "Blau"})).unwrap();
     for &x in &others {
         assert_eq!(categories(&s, x), ["Blau"]);
-        assert!(!waiting(&s, x), "a series or a meeting isn't changed on the server");
     }
+    let series_id = s.mailbox.events.values().find(|x| x.title == "Standup").unwrap().id;
+    let meeting_id = s.mailbox.events.values().find(|x| x.title == "Review").unwrap().id;
+    assert!(waiting(&s, series_id), "a whole series is changed on the server");
+    assert!(!waiting(&s, meeting_id), "a meeting isn't changed on the server");
     assert!(waiting(&s, e), "the appointment's change goes up");
     update_answer(&mut s, id, mailcraft_model::DavPutOver::Done);
     s.dav_enabled = false;
+    let before = s.mailbox.event_changes.clone();
     s.run("category.remove", &json!({"name": "Blau"})).unwrap();
     for &x in others.iter().chain([&e]) {
         assert!(categories(&s, x).is_empty());
-        assert!(!waiting(&s, x), "switched off, nothing goes up");
     }
+    assert_eq!(s.mailbox.event_changes, before, "switched off, nothing more goes up");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1917,3 +1923,6 @@ fn an_appointment_changed_after_a_lost_answer_and_deleted_is_deleted_as_it_went(
     let gone = deletes(&mut s, id);
     assert_eq!((gone.len(), gone.first().map(|d| d.etag.as_str())), (1, Some("\"e2\"")));
 }
+
+#[path = "dav_series_tests.rs"]
+mod series;
