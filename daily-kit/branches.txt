@@ -1,0 +1,8 @@
+# Merged into daily, in order, on top of UCSLabs/mailcraft main.
+# "pr:<number>" = an upstream pull request; anything else = a branch of this fork.
+pr:1955
+pr:2442
+fix/dav-find-typed-well-known
+contacts-trial
+series-trial
+daily-kit

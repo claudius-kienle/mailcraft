@@ -115,6 +115,9 @@ pub struct Attachment {
     /// Shown inside the body rather than in the attachment list.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inline: bool,
+    /// The saved classification of a calendar part while its bytes are kept outside memory.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub meeting_when_kept: bool,
     /// The bytes, when they are in memory. Empty for a file that is kept outside (`kept`) until
     /// something asks for it.
     #[serde(with = "crate::b64")]
@@ -128,7 +131,7 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn new(name: impl Into<String>, mime: impl Into<String>, data: Vec<u8>) -> Attachment {
-        Attachment { name: name.into(), mime: mime.into(), content_id: String::new(), inline: false, data: Arc::new(data), kept: None }
+        Attachment { name: name.into(), mime: mime.into(), data: Arc::new(data), ..Default::default() }
     }
 
     /// Whether it is a calendar part (an invitation, an answer to one).
