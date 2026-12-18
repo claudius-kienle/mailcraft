@@ -1,0 +1,20 @@
+# Build environment for the daily kit (Rust and the libraries the window needs).
+[workspace]
+name = "mailcraft-daily-kit"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64"]
+
+[dependencies]
+rust = ">=1.95"
+c-compiler = "*"
+cxx-compiler = "*"
+pkg-config = "*"
+libxkbcommon = "*"
+wayland = "*"
+gtk3 = "*"
+xorg-libx11 = "*"
+xorg-libxcursor = "*"
+xorg-libxrandr = "*"
+xorg-libxi = "*"
+libgl-devel = "*"
+dbus = "*"
