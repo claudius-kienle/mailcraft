@@ -1,0 +1,8 @@
+# Merged into daily, in order, on top of UCSLabs/mailcraft main.
+# "pr:<number>" = an upstream pull request; anything else = a branch of this fork.
+# (#2442 holds #1955; the series branch, #2713, builds on both.)
+pr:2442
+feat/dav-series-one-day
+# (#2524 with its conflicts against the series branch resolved.)
+daily-spelling
+daily-kit
